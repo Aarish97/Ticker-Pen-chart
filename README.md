@@ -1,6 +1,6 @@
 # 📈 Pro Trading Chart
 
-> A high-performance, TradingView-grade financial charting suite built with TypeScript, React, and HTML5 Canvas. Featuring **17 multi-chart grid layouts**, **48+ drawing & technical analysis tools**, **30+ indicators**, **dual-mode market datafeeds**, **universal webhook ingestion API**, and **interactive order & position management with drag-and-drop TP/SL brackets**.
+> A high-performance, TradingView-grade financial charting suite built with TypeScript, React, and HTML5 Canvas. Featuring **17 multi-chart grid layouts**, **48+ drawing & technical analysis tools**, **30+ indicators**, and **interactive order & position management with drag-and-drop TP/SL brackets**.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-3178C6.svg?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
@@ -13,7 +13,6 @@
 
 This charting suite proudly builds upon and draws architectural inspiration from two exceptional open-source projects:
 
-- **[KLineChart](https://github.com/klinecharts/KLineChart)** (`klinecharts/KLineChart`): The core financial charting engine providing high-speed candlestick rendering, time-scale mathematics, indicator panes, and coordinate projection.
 - **[lightweight-charts-line-tools](https://github.com/difurious/lightweight-charts-line-tools)** (`difurious/lightweight-charts-line-tools`): Advanced technical analysis drawing algorithms, geometric handle manipulation, anchor drag mechanics, and overlay coordinate persistence.
 
 We express our deepest gratitude to the authors and maintainers of these foundational libraries for advancing the state of open-source financial visualization.
@@ -82,33 +81,6 @@ Integrated multi-pane and overlay indicators with real-time recalculation:
 
 ---
 
-### 4. Dual-Mode Market Datafeed Engine
-Designed for any architecture:
-
-- **Mode 1: Separate Feeds**:
-  - Dedicated independent WebSocket and REST endpoints per asset class:
-    - **Crypto**: Built-in Binance spot & futures streaming or custom cryptocurrency endpoints.
-    - **Forex**: Dedicated currency pair endpoints (TwelveData, OANDA, custom broker).
-    - **Stocks**: US and global equity market feeds (NASDAQ, NYSE).
-    - **Commodities**: Metals and energy futures feeds (Gold, Silver, Oil).
-    - **Indices**: S&P 500, Nasdaq 100, Dow 30, DAX, Nikkei feeds.
-- **Mode 2: Unified Gateway**:
-  - Direct all asset classes through a single centralized gateway URL (`GET /klines?symbol=...&market=...`, `GET /symbols`, and WebSocket stream).
-- **Custom In-Memory Handlers (`customHandler`)**:
-  - Directly bind your host application's existing WebSocket, gRPC, or IPC connection (`getHistory`, `subscribe`, `searchSymbols`) without HTTP roundtrips.
-
----
-
-### 5. Universal Real-Time Webhook Ingestion API
-Ingest market ticks, klines, alerts, and bot orders through code without touching the UI:
-
-- **TradingView Alert Webhooks**: Ingests TradingView JSON alerts; automatically updates current candle bar and places interactive buy/sell orders, positions, and TP/SL bracket lines.
-- **Binance Kline Streams**: Parses native `{ e: "kline", s: "BTCUSDT", k: { ... } }` messages.
-- **Standard OHLCV Payloads**: Accepts single ticks or array datasets (`[[time, o, h, l, c, v]]` or `[{ timestamp, open, high, low, close, volume }]`) with automatic second-to-millisecond timestamp normalization.
-- **Automated Trade Signals**: Ingest `{ action: 'buy' | 'sell' | 'close' | 'reverse', price, amount, takeProfit, stopLoss }` to auto-plot interactive trading positions and execution markers on the canvas.
-
----
-
 ### 6. Interactive Trading & Position Management
 - **Draggable Order Lines**: Place limit/stop orders directly on the price scale and drag lines up/down to adjust order price.
 - **Live Position Overlays**: View active position cards directly on historical bars showing entry price, quantity, direction (Long/Short), and real-time unrealized PnL.
@@ -171,89 +143,14 @@ export default function Terminal() {
 
 ---
 
-### 3. Programmatic API Access (3 Layers)
+### 3. Programmatic API Access
 
-#### Layer 1: React Ref (`chartRef.current`)
+Use the component ref to change the symbol, timeframe, theme, layout, candles, and indicators. Use `datafeed` or `staticData` when supplying your own chart data.
+
 ```tsx
-// Switch layout to 4-chart quad grid
 chartRef.current?.setLayout('4');
-
-// Connect a custom market feed
-chartRef.current?.connectMarketFeed({
-  market: 'crypto',
-  restUrl: 'https://api.binance.com',
-  wsUrl: 'wss://stream.binance.com:9443/ws'
-});
-
-// Push an incoming webhook (e.g. from TradingView or a python bot)
-chartRef.current?.pushWebhook({
-  ticker: 'BTCUSDT',
-  action: 'buy',
-  price: 68500,
-  amount: 1,
-  takeProfit: 71000,
-  stopLoss: 66800
-});
-```
-
-#### Layer 2: Component Props (`<TradingChart ... />`)
-```tsx
-<TradingChart
-  symbol="BTCUSDT"
-  period="15m"
-  webhookConfig={{
-    autoPlotSignals: true, // Automatically plot incoming buy/sell signals as positions
-    format: 'auto'
-  }}
-  onWebhook={(event) => {
-    console.log('Webhook ingested:', event.result.type, event.result.symbol);
-  }}
-  marketConnection={{
-    mode: 'separate',
-    separate: {
-      forex: {
-        name: 'Forex Stream',
-        market: 'forex',
-        restUrl: 'https://api.twelvedata.com',
-        wsUrl: 'wss://ws.twelvedata.com/v1/quotes/price'
-      }
-    }
-  }}
-/>
-```
-
-#### Layer 3: Vanilla JS / HTML / Global Window API
-```html
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <link rel="stylesheet" href="./dist/trading-chart.css" />
-</head>
-<body style="margin: 0; background: #131722;">
-  <div id="chart" style="width: 100vw; height: 100vh;"></div>
-
-  <script src="https://unpkg.com/react@19/umd/react.production.min.js"></script>
-  <script src="https://unpkg.com/react-dom@19/umd/react-dom.production.min.js"></script>
-  <script src="./dist/trading-chart.umd.js"></script>
-
-  <script>
-    // 1. Initialize chart
-    const chart = TradingChart.create('#chart', {
-      symbol: 'BTCUSDT',
-      period: '15m',
-      theme: 'dark'
-    });
-
-    // 2. Control via global API from console or external scripts
-    window.marketConnectionApi.pushWebhook({
-      ticker: 'BTCUSDT',
-      price: 68500,
-      open: 68200, high: 68600, low: 68100, close: 68500, volume: 50
-    });
-  </script>
-</body>
-</html>
+chartRef.current?.addIndicator('RSI');
+chartRef.current?.setPeriod('1h');
 ```
 
 ---
@@ -266,19 +163,6 @@ chartRef.current?.pushWebhook({
 | `setPeriod` | `(period: string) => void` | Changes timeframe (`1m`, `5m`, `15m`, `1h`, `4h`, `1D`, etc.) |
 | `setTheme` | `(theme: 'dark' \| 'light') => void` | Dynamically switches color theme |
 | `setLayout` | `(layout: ChartLayout) => void` | Switches between the 17 multi-chart layouts |
-| `connectMarketFeed` | `(options: MarketFeedConnectOptions) => Promise<Result>` | Connects/updates REST and WebSocket feed |
-| `disconnectMarketFeed` | `(market?: MarketCategory \| 'unified') => void` | Disconnects the active market feed |
-| `pushWebhook` | `(payload: unknown, options?: WebhookPushOptions) => Result` | Ingests webhook payload with auto format detection |
-| `pushTick` | `(tick: CandleData & { symbol: string }) => void` | Pushes a single live price tick |
-| `pushCandles` | `(candles: CandleData[], symbol: string) => void` | Replaces/appends historical candlestick bars |
-| `addIndicator` | `(name: string, isStack?: boolean, options?: any) => void` | Adds indicator overlay or sub-pane |
-| `removeIndicator` | `(nameOrId: string) => void` | Removes an active indicator |
-| `exportDrawings` | `() => any[]` | Serializes all user drawings to JSON |
-| `importDrawings` | `(drawings: any[]) => void` | Restores drawing overlays from JSON |
-| `clearDrawings` | `() => void` | Removes all drawings from canvas |
-| `takeScreenshot` | `() => Promise<string>` | Exports high-resolution PNG data URL |
-| `openSettingsModal` | `() => void` | Opens visual chart customization dialog |
-| `openMarketConnectionModal`| `() => void` | Opens Market Feeds & Webhook dialog |
 
 ---
 
@@ -307,5 +191,4 @@ npm run lint
 
 This project is open-source under the [MIT License](LICENSE).
 
-- **Core Financial Engine**: [KLineChart](https://github.com/klinecharts/KLineChart) (Apache-2.0 License)
 - **Line Tools & Overlay Mechanics**: [lightweight-charts-line-tools](https://github.com/difurious/lightweight-charts-line-tools) (MIT License)

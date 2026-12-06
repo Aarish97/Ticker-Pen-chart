@@ -43,7 +43,7 @@ export class VerticalLine extends Drawing {
     this._verticalLineOptions = {
       ...this._options,
       showTime: showTime ?? true,
-      showLabel: showLabel ?? false,
+      showLabel: showLabel ?? true,
       labelText: labelText ?? '',
     };
   }

@@ -14,6 +14,7 @@ export interface DatePriceRangeOptions extends DrawingOptions {
   showBars?: boolean;
   showDays?: boolean;
   filled?: boolean;
+  fillOpacity?: number;
 }
 
 /**
@@ -39,7 +40,7 @@ export class DatePriceRange extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<DatePriceRangeOptions> = {}
   ) {
-    const { showPrices, showPercentage, showBars, showDays, filled, ...baseOptions } = options;
+    const { showPrices, showPercentage, showBars, showDays, filled, fillOpacity, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._measureOptions = {
@@ -49,6 +50,9 @@ export class DatePriceRange extends Drawing {
       showBars: showBars ?? true,
       showDays: showDays ?? true,
       filled: filled ?? true,
+      fillOpacity: typeof fillOpacity === 'number' && Number.isFinite(fillOpacity)
+        ? Math.max(0, Math.min(1, fillOpacity))
+        : 0.22,
     };
   }
 

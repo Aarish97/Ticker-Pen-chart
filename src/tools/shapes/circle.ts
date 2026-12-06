@@ -10,6 +10,11 @@ import { CirclePaneView } from './circle-pane-view';
  */
 export interface CircleOptions extends DrawingOptions {
   filled?: boolean;
+  fillOpacity?: number;
+  showCenterPoint?: boolean;
+  showDimensions?: boolean;
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -34,12 +39,17 @@ export class Circle extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<CircleOptions> = {}
   ) {
-    const { filled, ...baseOptions } = options;
+    const { filled, fillOpacity, showCenterPoint, showDimensions, showLabel, labelText, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._circleOptions = {
       ...this._options,
       filled: filled ?? true,
+      fillOpacity: fillOpacity ?? 0.2,
+      showCenterPoint: showCenterPoint ?? true,
+      showDimensions: showDimensions ?? false,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

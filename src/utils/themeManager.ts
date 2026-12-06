@@ -32,6 +32,48 @@ export function getEffectiveChromeTheme(mode: ChromeThemeMode): 'light' | 'dark'
   return mode;
 }
 
+/** Returns true when the active chrome UI theme is Light. */
+export function isLightChrome(): boolean {
+  if (typeof document === 'undefined') return false;
+  return (
+    document.body?.getAttribute('data-chrome-theme') === 'light' ||
+    document.documentElement?.getAttribute('data-chrome-theme') === 'light'
+  );
+}
+
+/**
+ * Subscribe to chrome theme changes triggered either via `chrome-theme-changed`
+ * or direct DOM `data-chrome-theme` attribute updates.
+ */
+export function subscribeChromeTheme(
+  onChange: (effective: 'light' | 'dark', mode: ChromeThemeMode) => void
+): () => void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return () => {};
+
+  const notify = (detailMode?: ChromeThemeMode, detailEffective?: 'light' | 'dark') => {
+    const mode = detailMode ?? getSavedChromeThemeMode();
+    const effective = detailEffective ?? (isLightChrome() ? 'light' : 'dark');
+    onChange(effective, mode);
+  };
+
+  const handleEvent = (event: Event) => {
+    const detail = (event as CustomEvent<{ mode?: ChromeThemeMode; effective?: 'light' | 'dark' }>).detail;
+    notify(detail?.mode, detail?.effective);
+  };
+
+  const observer = new MutationObserver(() => notify());
+  if (document.body) {
+    observer.observe(document.body, { attributes: true, attributeFilter: ['data-chrome-theme'] });
+  }
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-chrome-theme'] });
+  window.addEventListener('chrome-theme-changed', handleEvent);
+
+  return () => {
+    window.removeEventListener('chrome-theme-changed', handleEvent);
+    observer.disconnect();
+  };
+}
+
 export function applyChromeTheme(mode: ChromeThemeMode): void {
   if (typeof document === 'undefined') return;
   const effective = getEffectiveChromeTheme(mode);

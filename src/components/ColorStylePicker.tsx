@@ -1,5 +1,7 @@
-import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useId } from 'react';
 import { createPortal } from 'react-dom';
+import { announcePanelOpen, subscribeCloseOtherPanels } from '../utils/panelCoordinator';
+import { usePortalContainer } from '../utils/fullscreenPortal';
 
 interface ColorStylePickerProps {
   color: string; // hex or rgb/rgba or 'transparent'
@@ -159,6 +161,7 @@ export default function ColorStylePicker({
   onChange
 }: ColorStylePickerProps) {
   const [isOpen, setIsOpen] = useState(false);
+  const stylePickerId = useId();
   const [isHovered, setIsHovered] = useState(false);
   const { hex, opacity: parsedAlpha } = parseColorAndAlpha(color, opacity !== undefined ? opacity : 1);
   const effectiveOpacity = opacity !== undefined ? opacity : parsedAlpha;
@@ -166,6 +169,11 @@ export default function ColorStylePicker({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   const hiddenInputRef = useRef<HTMLInputElement>(null);
+  const portalContainer = usePortalContainer();
+
+  useEffect(() => {
+    return subscribeCloseOtherPanels(`color-style-picker-${stylePickerId}`, 'subdropdown', () => setIsOpen(false));
+  }, [stylePickerId]);
 
   const [chromeTheme, setChromeTheme] = useState<'light' | 'dark'>(() => {
     if (typeof document !== 'undefined') {
@@ -237,6 +245,7 @@ export default function ColorStylePicker({
   const handleToggle = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!isOpen) {
+      announcePanelOpen(`color-style-picker-${stylePickerId}`, 'subdropdown');
       const coords = getComputedCoords();
       if (coords) setPopoverCoords(coords);
       setIsOpen(true);
@@ -343,13 +352,14 @@ export default function ColorStylePicker({
     <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
       <button
         ref={triggerRef}
+        data-color-picker-trigger="true"
         type="button"
         onClick={handleToggle}
         onMouseEnter={() => setIsHovered(true)}
         onMouseLeave={() => setIsHovered(false)}
         style={isPureColorBox ? {
-          width: hideStyleSelector ? '28px' : `${boxSize}px`,
-          height: '26px',
+          width: hideStyleSelector ? '32px' : `${boxSize}px`,
+          height: '30px',
           borderRadius: '4px',
           border: isOpen ? '1.5px solid #2962ff' : (isLight ? '1px solid #d1d4dc' : '1px solid #2a2e39'),
           backgroundColor: isLight ? '#ffffff' : '#1c2030',
@@ -373,8 +383,8 @@ export default function ColorStylePicker({
           flexDirection: 'column',
           alignItems: 'center',
           justifyContent: 'center',
-          width: '24px',
-          height: '24px'
+          width: '28px',
+          height: '30px'
         } : (isFillColorPicker || isBorderColorPicker) ? {
           backgroundColor: isHovered || isOpen ? (isLight ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.08)') : 'transparent',
           border: 'none',
@@ -388,13 +398,13 @@ export default function ColorStylePicker({
           flexDirection: 'column',
           alignItems: 'center',
           justifyContent: 'center',
-          width: '28px',
-          height: '26px',
+          width: '32px',
+          height: '30px',
           gap: '1px',
           transition: 'background-color 0.15s'
         } : {
-          width: hideStyleSelector ? '28px' : '76px',
-          height: '26px',
+          width: hideStyleSelector ? '32px' : '82px',
+          height: '30px',
           borderRadius: '4px',
           border: isOpen ? '1.5px solid #2962ff' : (isLight ? '1px solid #d1d4dc' : '1px solid #2a2e39'),
           backgroundColor: isLight ? '#ffffff' : '#1c2030',
@@ -413,8 +423,8 @@ export default function ColorStylePicker({
         {isPureColorBox ? (
           <div 
             style={{
-              width: '20px',
-              height: '20px',
+              width: '22px',
+              height: '22px',
               borderRadius: '3px',
               background: isNone
                 ? `repeating-conic-gradient(${isLight ? '#d1d4dc 0% 25%, #ffffff 0% 50%' : '#2a2e39 0% 25%, #131722 0% 50%'}) 50% / 6px 6px`
@@ -428,36 +438,36 @@ export default function ColorStylePicker({
             }}
           >
             {isNone && (
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
                 <line x1="2" y1="14" x2="14" y2="2" stroke="#f23645" strokeWidth="2" strokeLinecap="round" />
               </svg>
             )}
           </div>
         ) : isTextColorPicker ? (
           <>
-            <span style={{ fontSize: '13px', fontWeight: 'bold', color: isLight ? '#131722' : '#d1d4dc', lineHeight: '1' }}>A</span>
+            <span style={{ fontSize: '16px', fontWeight: 'bold', color: isLight ? '#131722' : '#d1d4dc', lineHeight: '1' }}>A</span>
             {isNone ? (
-              <div style={{ width: '14px', height: '3px', backgroundColor: '#f23645', marginTop: '2px', borderRadius: '1px' }} />
+              <div style={{ width: '18px', height: '3.5px', backgroundColor: '#f23645', marginTop: '2px', borderRadius: '1px' }} />
             ) : (
-              <div style={{ width: '14px', height: '3px', backgroundColor: rgba, marginTop: '2px', borderRadius: '1px' }} />
+              <div style={{ width: '18px', height: '3.5px', backgroundColor: rgba, marginTop: '2px', borderRadius: '1px' }} />
             )}
           </>
         ) : isBorderColorPicker ? (
           <>
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" style={{ marginTop: '1px' }}>
+            <svg width="19" height="19" viewBox="0 0 16 16" fill="none" style={{ marginTop: '1px' }}>
               <rect x="2" y="2" width="12" height="12" rx="1.5" stroke={isHovered || isOpen ? (isLight ? "#131722" : "#ffffff") : (isLight ? "#5d606b" : "#d1d4dc")} strokeWidth="1.4" />
               <line x1="8" y1="2" x2="8" y2="14" stroke={isHovered || isOpen ? (isLight ? "#131722" : "#ffffff") : (isLight ? "#5d606b" : "#d1d4dc")} strokeWidth="1" strokeDasharray="1.5 1.5" />
               <line x1="2" y1="8" x2="14" y2="8" stroke={isHovered || isOpen ? (isLight ? "#131722" : "#ffffff") : (isLight ? "#5d606b" : "#d1d4dc")} strokeWidth="1" strokeDasharray="1.5 1.5" />
             </svg>
             {isNone ? (
-              <div style={{ width: '14px', height: '3px', backgroundColor: '#f23645', marginTop: '2px', borderRadius: '1px' }} />
+              <div style={{ width: '18px', height: '3.5px', backgroundColor: '#f23645', marginTop: '2px', borderRadius: '1px' }} />
             ) : (
-              <div style={{ width: '14px', height: '3px', backgroundColor: rgba, marginTop: '2px', borderRadius: '1px' }} />
+              <div style={{ width: '18px', height: '3.5px', backgroundColor: rgba, marginTop: '2px', borderRadius: '1px' }} />
             )}
           </>
         ) : isFillColorPicker ? (
           <>
-            <svg width="15" height="15" viewBox="0 0 991.5 991.5" style={{ marginTop: '1px', transform: 'scaleX(-1)' }}>
+            <svg width="19" height="19" viewBox="0 0 991.5 991.5" style={{ marginTop: '1px', transform: 'scaleX(-1)' }}>
               <path d="M100.8,540.801H501c11.5,0,20.8,9.299,20.8,20.799v26.6c0.2,0,0.5,0,0.7,0h78.6c0.2,0,0.5,0,0.7,0v-26.6 C601.8,506,556.6,460.8,501,460.8H100.8c-11.5,0-20.8-9.3-20.8-20.8V273.5c0-11.5,9.3-20.8,20.8-20.8h11.1v-80h-11.1 C45.2,172.7,0,217.9,0,273.5V440C0,495.6,45.2,540.801,100.8,540.801z" fill={isHovered || isOpen ? (isLight ? '#131722' : '#ffffff') : (isLight ? '#5d606b' : '#868993')} style={{ transition: 'fill 0.15s' }} />
               <path d="M931.5,21.5H231.9c-33.1,0-60,26.9-60,60v206.3c0,33.1,26.9,60,60,60h699.6c33.1,0,60-26.9,60-60V81.5 C991.5,48.3,964.6,21.5,931.5,21.5z" fill={isNone ? 'transparent' : rgba} />
               <path d="M601.7,618.199c-0.2,0-0.5,0-0.7,0h-78.5c-0.2,0-0.5,0-0.7,0c-32.8,0.4-59.3,27.102-59.3,60V910c0,33.1,26.9,60,60,60h78.6 c33.101,0,60-26.9,60-60V678.199C661,645.301,634.6,618.6,601.7,618.199z" fill={isHovered || isOpen ? (isLight ? '#131722' : '#ffffff') : (isLight ? '#5d606b' : '#868993')} style={{ transition: 'fill 0.15s' }} />
@@ -465,8 +475,8 @@ export default function ColorStylePicker({
             {isNone ? (
               <div
                 style={{
-                  width: '14px',
-                  height: '3px',
+                  width: '18px',
+                  height: '3.5px',
                   borderRadius: '1px',
                   background: `repeating-conic-gradient(${isLight ? '#d1d4dc 0% 25%, #ffffff 0% 50%' : '#2a2e39 0% 25%, #131722 0% 50%'}) 50% / 3px 3px`,
                   border: '1px solid #f23645',
@@ -475,7 +485,7 @@ export default function ColorStylePicker({
                 }}
               />
             ) : (
-              <div style={{ width: '14px', height: '3px', backgroundColor: rgba, marginTop: '2px', borderRadius: '1px' }} />
+              <div style={{ width: '18px', height: '3.5px', backgroundColor: rgba, marginTop: '2px', borderRadius: '1px' }} />
             )}
           </>
         ) : (
@@ -483,8 +493,8 @@ export default function ColorStylePicker({
             {/* Color Block */}
             <div 
               style={{
-                width: '20px',
-                height: '20px',
+                width: '22px',
+                height: '22px',
                 borderRadius: '3px',
                 background: isNone
                   ? `repeating-conic-gradient(${isLight ? '#d1d4dc 0% 25%, #ffffff 0% 50%' : '#2a2e39 0% 25%, #131722 0% 50%'}) 50% / 6px 6px`
@@ -498,7 +508,7 @@ export default function ColorStylePicker({
               }}
             >
               {isNone && (
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
                   <line x1="2" y1="14" x2="14" y2="2" stroke="#f23645" strokeWidth="2" strokeLinecap="round" />
                 </svg>
               )}
@@ -541,7 +551,7 @@ export default function ColorStylePicker({
       />
 
       {/* Popover Dropdown Portal (Floats seamlessly outside all modals/panels) */}
-      {isOpen && popoverCoords && typeof document !== 'undefined' && createPortal(
+      {isOpen && popoverCoords && portalContainer && createPortal(
         <div
           ref={popupRef}
           style={{
@@ -758,7 +768,7 @@ export default function ColorStylePicker({
             </button>
           </div>
         </div>,
-        document.body
+        portalContainer
       )}
 
       {/* Styled range input slider thumb */}

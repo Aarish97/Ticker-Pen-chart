@@ -3,7 +3,7 @@ import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'f
 
 import type { VerticalLine } from './vertical-line';
 import type { Point } from '../../core/types';
-import { applyStyle, drawLine, drawControlPoints, drawLabel } from '../../rendering/canvas-utils';
+import { applyStyle, drawLine, drawControlPoints, drawLabel, drawCrispPillLabel, resolveLabelBadgeStyle } from '../../rendering/canvas-utils';
 
 export class VerticalLinePaneView implements IPrimitivePaneView {
   private _renderer: VerticalLinePaneRenderer;
@@ -55,10 +55,32 @@ class VerticalLinePaneRenderer implements IPrimitivePaneRenderer {
     const end: Point = { x, y: viewport.height };
     drawLine(ctx, start, end, pixelRatio);
 
-    // Draw time label
+    // Draw custom text label directly on vertical line when enabled
     const options = this._drawing.verticalLineOptions;
+    const customLabel = options.showLabel !== false ? (options.labelText || '').trim() : '';
+    if (customLabel) {
+      const badgeStyle = resolveLabelBadgeStyle(options, this._drawing.style.lineColor || '#2962FF', 'rgba(19, 23, 34, 0.88)', true);
+      const hAlign = options.labelAlign ?? 'center';
+      const vAlign = options.labelVAlign ?? 'top';
+      const pillH = (badgeStyle.fontSize ?? 11) + 6;
+      const topY = Math.max(20, Math.round(pillH / 2 + 12));
+      const bottomY = Math.max(topY + 8, viewport.height - (options.showTime ? Math.round(pillH / 2 + 28) : Math.round(pillH / 2 + 14)));
+      const labelY = vAlign === 'bottom' ? bottomY : vAlign === 'middle' ? viewport.height / 2 : topY;
+      const labelX = hAlign === 'left' ? Math.max(8, x - 10) : hAlign === 'right' ? Math.min(viewport.width - 8, x + 10) : x;
+      const textBoxAlign: 'left' | 'center' | 'right' =
+        hAlign === 'left' ? 'right' : hAlign === 'right' ? 'left' : 'center';
+      drawCrispPillLabel(
+        ctx,
+        customLabel,
+        { x: labelX, y: labelY },
+        { ...badgeStyle, align: textBoxAlign },
+        pixelRatio
+      );
+    }
+
+    // Draw time label
     if (options.showTime) {
-      const timeText = options.labelText || formatTimeValue(anchor.time);
+      const timeText = formatTimeValue(anchor.time);
       drawLabel(
         ctx,
         timeText,

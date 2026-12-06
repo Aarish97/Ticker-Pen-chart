@@ -2,7 +2,8 @@ import type { IPrimitivePaneView, IPrimitivePaneRenderer } from 'lightweight-cha
 import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'fancy-canvas';
 
 import type { DatePriceRange } from './date-price-range';
-import { applyStyle, drawLine, drawControlPoints, drawText, getDashPattern } from '../../rendering/canvas-utils';
+import { applyStyle, drawLine, drawControlPoints, drawCrispMultiLineCard, getDashPattern } from '../../rendering/canvas-utils';
+import { resolveColorWithOpacity } from '../patterns/harmonic-pattern-pane-view';
 
 function formatDuration(startTime: any, endTime: any, days: number): string {
   let ms = 0;
@@ -145,12 +146,21 @@ class DatePriceRangePaneRenderer implements IPrimitivePaneRenderer {
     const centerY = (top + bottom) / 2;
 
     const isUp = info.isUp;
-    const mainColor = isUp ? '#089981' : '#f23645';
-    const cardBgColor = isUp ? '#089981' : '#ff4961';
-    const fillColor = isUp ? 'rgba(8, 153, 129, 0.22)' : 'rgba(242, 54, 69, 0.22)';
+    const hasCustomLine = Boolean(
+      this._drawing.style.lineColor &&
+      this._drawing.style.lineColor !== 'auto' &&
+      this._drawing.style.lineColor !== 'transparent'
+    );
+    const mainColor = hasCustomLine ? this._drawing.style.lineColor : (isUp ? '#089981' : '#f23645');
+    const cardBgColor = hasCustomLine ? this._drawing.style.lineColor : (isUp ? '#089981' : '#ff4961');
+    const fillOpacity = typeof options.fillOpacity === 'number' ? options.fillOpacity : 0.22;
+    const fillBase = this._drawing.style.fillColor && this._drawing.style.fillColor !== 'transparent'
+      ? this._drawing.style.fillColor
+      : mainColor;
+    const fillColor = resolveColorWithOpacity(fillBase, mainColor, fillOpacity);
 
     // 1. Draw filled rectangle background
-    if (options.filled) {
+    if (options.filled !== false) {
       ctx.fillStyle = fillColor;
       ctx.fillRect(left * pixelRatio, top * pixelRatio, width * pixelRatio, height * pixelRatio);
     }
@@ -158,7 +168,7 @@ class DatePriceRangePaneRenderer implements IPrimitivePaneRenderer {
     // 2. Center horizontal and vertical axis lines with dashed styling
     ctx.strokeStyle = mainColor;
     ctx.fillStyle = mainColor;
-    ctx.lineWidth = 1 * pixelRatio;
+    ctx.lineWidth = Math.max(1, this._drawing.style.lineWidth || 1) * pixelRatio;
     ctx.setLineDash([4 * pixelRatio, 4 * pixelRatio]);
 
     // Horizontal axis line through center
@@ -274,59 +284,45 @@ class DatePriceRangePaneRenderer implements IPrimitivePaneRenderer {
       }
     } catch (e) {}
 
-    // Format 3 text lines
-    const line1 = formatLine1(info.priceChange, info.priceChangePercent);
+    // Format enabled text lines
+    const showPrices = options.showPrices !== false;
+    const showPct = options.showPercentage !== false;
+    const showBars = options.showBars !== false;
+    const showDays = options.showDays !== false;
+    const customLbl = options.showLabel !== false ? (options.labelText || '').trim() : '';
+
+    const lines: string[] = [];
+    if (customLbl) lines.push(customLbl);
+    if (showPrices || showPct) {
+      const fullLine1 = formatLine1(info.priceChange, info.priceChangePercent);
+      if (showPrices && showPct) {
+        lines.push(fullLine1);
+      } else if (showPrices) {
+        lines.push(fullLine1.replace(/\s*\([^)]*\)\s*/, ' ').trim());
+      } else {
+        const sign = info.priceChange < 0 ? '−' : '+';
+        lines.push(`(${sign}${Math.abs(info.priceChangePercent).toFixed(2)}%)`);
+      }
+    }
     const durationStr = formatDuration(info.startTime, info.endTime, info.days);
-    const line2 = `${barCount} ${barCount === 1 ? 'bar' : 'bars'}, ${durationStr}`;
+    const timeParts: string[] = [];
+    if (showBars) timeParts.push(`${barCount} ${barCount === 1 ? 'bar' : 'bars'}`);
+    if (showDays) timeParts.push(durationStr);
+    if (timeParts.length > 0) lines.push(timeParts.join(', '));
     const volStr = formatVolume(totalVolume);
-    const line3 = `Vol ${volStr}`;
+    lines.push(`Vol ${volStr}`);
 
-    const lines = [line1, line2, line3];
-
-    // 5. Tooltip Card dimensions and text
-    const fontSize = 12;
-    const fontSmallSize = 11;
-    const lineHeight = 16;
-    const paddingX = 16;
-    const paddingY = 8;
-
-    let maxTextWidth = 0;
-    for (let i = 0; i < lines.length; i++) {
-      ctx.font = i === 0 ? `600 ${fontSize * pixelRatio}px 'Rubik', sans-serif` : `400 ${fontSmallSize * pixelRatio}px 'Rubik', sans-serif`;
-      const w = ctx.measureText(lines[i]).width / pixelRatio;
-      if (w > maxTextWidth) maxTextWidth = w;
-    }
-
-    const cardWidth = maxTextWidth + paddingX * 2;
-    const cardHeight = lines.length * lineHeight + paddingY * 2;
-
-    const cardX = centerX - cardWidth / 2;
-    let cardY = bottom + 12;
-    if (cardY + cardHeight > viewport.height - 10) {
-      cardY = top - cardHeight - 12;
-    }
-
-    const cornerRadius = 6 * pixelRatio;
-    const cX = cardX * pixelRatio;
-    const cY = cardY * pixelRatio;
-    const cW = cardWidth * pixelRatio;
-    const cH = cardHeight * pixelRatio;
-
-    // Background Card
-    ctx.fillStyle = cardBgColor;
-    drawRoundedRect(ctx, cX, cY, cW, cH, cornerRadius);
-    ctx.fill();
-
-    // Card Text
-    ctx.fillStyle = '#ffffff';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-
-    for (let i = 0; i < lines.length; i++) {
-      ctx.font = i === 0 ? `600 ${fontSize * pixelRatio}px 'Rubik', sans-serif` : `400 ${fontSmallSize * pixelRatio}px 'Rubik', sans-serif`;
-      const textY = cardY + paddingY + (i + 0.5) * lineHeight;
-      ctx.fillText(lines[i], centerX * pixelRatio, textY * pixelRatio);
-    }
+    const effFontSz = options.labelFontSize ?? 12;
+    const estH = lines.length * (effFontSz + 4) + 16;
+    const cardAnchorY = bottom + 12 + estH > viewport.height - 10 ? top - 12 - estH / 2 : bottom + 12 + estH / 2;
+    drawCrispMultiLineCard(
+      ctx,
+      lines,
+      { x: centerX, y: cardAnchorY },
+      options,
+      { bg: cardBgColor, text: '#ffffff', fontSize: 12, padX: 16, padY: 8, radius: 6, align: 'center' },
+      pixelRatio
+    );
 
 
     // Control points when selected/editing

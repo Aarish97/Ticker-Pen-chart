@@ -82,105 +82,7 @@ You can mount the chart into any HTML container element in Vanilla JS, Vue, Angu
 ```
 
 ---
-
-## 3. Dual-Mode Market Connection System (Separate Webhooks vs Unified Single API)
-
-The chart features a **Dual-Mode Market Connection System** allowing you to connect markets either:
-1. **Type 1: Separate Market Connections** (Crypto has its own dedicated connection/webhook, Forex has its own separate connection, Stocks has its own separate connection, etc.)
-2. **Type 2: Unified Single API** (Connect ALL markets through 1 unified API / Webhook gateway)
-
-You can connect both **Programmatically via your Application** and **Manually via the Chart UI**.
-
----
-
-### Option A: Connect Programmatically via Your Application
-
-#### 1. Type 1: Separate Market Connections (Per-Market Webhooks / APIs)
-In this mode, Crypto, Forex, Stocks, etc. connect to their own separate backend endpoints:
-
-```javascript
-// Access the global Market Connection API
-const api = window.marketConnectionApi;
-
-// 1. Set mode to 'separate'
-api.setMode('separate');
-
-// 2. Connect Crypto to your dedicated Crypto Webhook / API
-api.setMarketConfig('crypto', {
-  name: 'My Crypto Bot Webhook',
-  restUrl: 'https://my-trading-bot.com/api/crypto/webhook',
-  wsUrl: 'wss://my-trading-bot.com/ws/crypto',
-  apiKey: 'CRYPTO_SECRET_KEY'
-});
-
-// 3. Connect Forex to your separate Forex Webhook / API (e.g. MetaTrader or Oanda)
-api.setMarketConfig('forex', {
-  name: 'Forex MT5 Webhook',
-  restUrl: 'https://my-trading-bot.com/api/forex/webhook',
-  wsUrl: 'wss://my-trading-bot.com/ws/forex',
-  apiKey: 'FOREX_SECRET_KEY'
-});
-
-// 4. Connect Stocks to your separate Stocks API (e.g. Alpaca / Polygon)
-api.setMarketConfig('stock', {
-  name: 'Alpaca Stocks Webhook',
-  restUrl: 'https://my-trading-bot.com/api/stocks/webhook',
-  wsUrl: 'wss://my-trading-bot.com/ws/stocks'
-});
-```
-
-#### 2. Type 2: Unified Single Gateway (All Markets by 1 API)
-In this mode, all markets route through a single unified backend API gateway:
-
-```javascript
-// Connect all markets through 1 unified API
-window.marketConnectionApi.setMode('unified');
-
-window.marketConnectionApi.setUnifiedConfig({
-  restUrl: 'https://my-unified-server.com/api/market',
-  wsUrl: 'wss://my-unified-server.com/ws/market',
-  apiKey: 'MASTER_GATEWAY_TOKEN'
-});
-```
-
-The unified API receives standard queries:
-- Historical: `GET /klines?symbol=BTCUSDT&market=crypto&interval=15m`
-- Symbols: `GET /symbols?query=BTC&market=crypto`
-
----
-
-### Push Live Webhook Ticks from Your Application
-
-If your application or Electron bot receives real-time price updates or trade signals via webhook, you can push them directly into the chart in **1 line of code**:
-
-```javascript
-// Push a live candle tick to the chart immediately
-window.marketConnectionApi.pushTick({
-  symbol: 'BTCUSDT',
-  timestamp: Date.now(),
-  open: 96450.0,
-  high: 96520.5,
-  low: 96410.0,
-  close: 96495.2,
-  volume: 12.4
-});
-```
-
----
-
-### Option B: Connect Manually via the Chart UI
-
-1. Click the **"⚡ Feeds & Webhooks"** button inside the **Symbol Search modal** or the **"Market Feeds & Webhooks"** button in **Settings**.
-2. A sleek modal will appear allowing you to:
-   - Toggle between **"Type 1: Separate Market Connections"** and **"Type 2: Unified Single Gateway"**.
-   - Input your custom REST / Webhook base URL and WebSocket URL for each market category (`Crypto`, `Forex`, `Stocks`, `Commodities`).
-   - Click **"Test Connection"** to measure live latency (ping ms).
-   - Use quick presets (`Binance Feed`, `Localhost Bot 127.0.0.1:8000`).
-   - Settings are automatically saved to `localStorage` and persist across sessions.
-
----
-
-## 4. Using Static / Offline / Backtest Data
+## 3. Using Static / Offline / Backtest Data
 
 For backtesting results, historical simulations, or offline CSV datasets:
 
@@ -211,7 +113,7 @@ export function BacktestChart() {
 
 ---
 
-## 5. Managing Orders, Positions & Executions on Chart
+## 4. Managing Orders, Positions & Executions on Chart
 
 The chart provides a complete, interactive **TradingPositionOverlay** that renders real-time PnL tracking, drag-to-set Take Profit (TP) and Stop Loss (SL) lines, Reverse Position button, Close Position button, and historical execution arrows.
 
@@ -339,7 +241,7 @@ window.dispatchEvent(new CustomEvent('trading:close-position', {
 
 ---
 
-## 6. Programmatic Chart Controller (Ref API)
+## 5. Programmatic Chart Controller (Ref API)
 
 Use the chart's imperative ref API to control it from your application headers, sidebars, or bot triggers:
 
@@ -371,7 +273,7 @@ export function Dashboard() {
 
 ---
 
-## 7. Props & Configuration Reference
+## 6. Props & Configuration Reference
 
 | Prop | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -387,7 +289,6 @@ export function Dashboard() {
 | `headerVisible` | `boolean` | `true` | Show/hide top header & timeframe bar. |
 | `drawingBarVisible` | `boolean` | `true` | Show/hide left drawing tools bar. |
 | `settingsModalEnabled` | `boolean` | `true` | Enable/disable built-in Chart Settings dialog. |
-| `marketModalEnabled` | `boolean` | `true` | Enable/disable built-in Market Connections dialog. |
 | `onSymbolChange` | `(symbol: string) => void` | - | Fired when user selects a new symbol. |
 | `onPeriodChange` | `(period: string) => void` | - | Fired when timeframe changes. |
 | `onLayoutChange` | `(layout: string) => void` | - | Fired when multi-chart grid layout changes. |
@@ -396,7 +297,7 @@ export function Dashboard() {
 
 ---
 
-## 8. Modular Sub-Components (Use on Separate or As One)
+## 7. Modular Sub-Components (Use on Separate or As One)
 
 You can import and use any element separately if you prefer a custom layout:
 
@@ -405,7 +306,6 @@ import {
   TradingChart,           // All-in-one unified component
   SideToolPanel,          // Standalone left drawing tools bar
   ChartSettingsModal,     // Standalone chart settings modal
-  MarketConnectionModal,  // Standalone dual-mode market connection modal
   TickerPenProWidget,     // Standalone core chart canvas + period bar
   DrawingDragToolbar      // Standalone floating drawing toolbar
 } from 'trading-chart';

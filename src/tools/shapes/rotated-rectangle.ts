@@ -10,7 +10,11 @@ import { RotatedRectanglePaneView } from './rotated-rectangle-pane-view';
  */
 export interface RotatedRectangleOptions extends DrawingOptions {
   filled?: boolean;
+  fillOpacity?: number;
   showDimensions?: boolean;
+  showMiddleLine?: boolean;
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -36,13 +40,17 @@ export class RotatedRectangle extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<RotatedRectangleOptions> = {}
   ) {
-    const { filled, showDimensions, ...baseOptions } = options;
+    const { filled, fillOpacity, showDimensions, showMiddleLine, showLabel, labelText, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._rotatedRectangleOptions = {
       ...this._options,
       filled: filled ?? true,
+      fillOpacity: fillOpacity ?? 0.2,
       showDimensions: showDimensions ?? false,
+      showMiddleLine: showMiddleLine ?? false,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

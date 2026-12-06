@@ -34,12 +34,12 @@ export class DoubleCurve extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<DoubleCurveOptions> = {}
   ) {
-    const { showControlPoints, resolution, ...baseOptions } = options;
+    const { showControlPoints, showControlLines, resolution, ...baseOptions } = options as any;
     super(id, anchors, style, baseOptions);
 
     this._doubleCurveOptions = {
       ...this._options,
-      showControlPoints: showControlPoints ?? false,
+      showControlPoints: showControlPoints ?? showControlLines ?? false,
       resolution: resolution ?? 50,
     };
   }

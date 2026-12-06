@@ -10,6 +10,9 @@ import { ArcPaneView } from './arc-pane-view';
  */
 export interface ArcOptions extends DrawingOptions {
   filled?: boolean;
+  fillOpacity?: number;
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -34,12 +37,15 @@ export class Arc extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<ArcOptions> = {}
   ) {
-    const { filled, ...baseOptions } = options;
+    const { filled, fillOpacity, showLabel, labelText, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._arcOptions = {
       ...this._options,
       filled: filled ?? true,
+      fillOpacity: fillOpacity ?? 0.2,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

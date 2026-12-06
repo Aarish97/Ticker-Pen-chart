@@ -4,11 +4,26 @@ import ColorPicker from './ColorPicker';
 import ColorStylePicker from './ColorStylePicker';
 import CustomDropdown from './CustomDropdown';
 import { ShortcutsSettingsTab } from './ShortcutsSettingsTab';
+import { DEFAULT_FOOTPRINT_STYLE_CONFIG } from '../core/volume-footprint';
+import { DEFAULT_ORDERFLOW_STYLE_CONFIG } from '../core/order-flow';
+import { announcePanelOpen, subscribeCloseOtherPanels } from '../utils/panelCoordinator';
+import { usePortalContainer } from '../utils/fullscreenPortal';
+import { useWheelNumberStep } from '../utils/useWheelNumberStep';
+import {
+  getSavedChartType,
+  saveChartType,
+  resolveActiveChartIdx,
+  dispatchChartTypeChanged,
+  type ChartTypeChangedDetail,
+} from '../utils/chartTypeStorage';
 
 export interface ChartSettingsModalProps {
   isOpen?: boolean;
   onClose?: () => void;
   onApply?: (styles: any) => void;
+  activeChartIdx?: number;
+  initialStyles?: any;
+  syncSettings?: boolean;
 }
 
 
@@ -29,6 +44,13 @@ const CustomNumberInput = ({ value, min, max, onChange, width = '94px', suffix =
   valueRef.current = value;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const wheelWrapRef = useRef<HTMLDivElement>(null);
+
+  useWheelNumberStep(wheelWrapRef, (dir, shiftKey) => {
+    const mult = shiftKey ? 5 : 1;
+    const nextVal = Math.max(min, Math.min(max, valueRef.current + dir * mult));
+    onChangeRef.current(nextVal);
+  });
 
   const startChanging = (direction: 'up' | 'down') => {
     stopChanging();
@@ -69,7 +91,7 @@ const CustomNumberInput = ({ value, min, max, onChange, width = '94px', suffix =
 
   useEffect(() => {
     const handleTheme = (e: any) => {
-      setTheme(e.detail?.theme || (document.body.getAttribute('data-chrome-theme') === 'light' ? 'light' : 'dark'));
+      setTheme(e.detail?.effective || e.detail?.theme || (document.body.getAttribute('data-chrome-theme') === 'light' ? 'light' : 'dark'));
     };
     window.addEventListener('chrome-theme-changed', handleTheme);
     return () => window.removeEventListener('chrome-theme-changed', handleTheme);
@@ -79,10 +101,12 @@ const CustomNumberInput = ({ value, min, max, onChange, width = '94px', suffix =
 
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-      <div 
-        style={{ 
-          position: 'relative', 
-          width: width, 
+      <div
+        ref={wheelWrapRef}
+        title="Scroll wheel or click arrows to adjust"
+        style={{
+          position: 'relative',
+          width: width,
           height: '34px',
           boxSizing: 'border-box'
         }}
@@ -236,7 +260,7 @@ const CustomCheckbox = ({ checked, onChange, label }: CustomCheckboxProps) => {
 
   useEffect(() => {
     const handleTheme = (e: any) => {
-      setTheme(e.detail?.theme || (document.body.getAttribute('data-chrome-theme') === 'light' ? 'light' : 'dark'));
+      setTheme(e.detail?.effective || e.detail?.theme || (document.body.getAttribute('data-chrome-theme') === 'light' ? 'light' : 'dark'));
     };
     window.addEventListener('chrome-theme-changed', handleTheme);
     return () => window.removeEventListener('chrome-theme-changed', handleTheme);
@@ -291,7 +315,14 @@ const CustomCheckbox = ({ checked, onChange, label }: CustomCheckboxProps) => {
 };
 
 
-export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: propIsOpen, onClose, onApply }) => {
+export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({
+  isOpen: propIsOpen,
+  onClose,
+  onApply,
+  activeChartIdx,
+  initialStyles,
+  syncSettings = true,
+}) => {
   const [internalIsOpen, setInternalIsOpen] = useState(false);
   const isSettingsOpen = propIsOpen !== undefined ? propIsOpen : internalIsOpen;
 
@@ -312,36 +343,61 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
 
   useEffect(() => {
     const handleTheme = (e: any) => {
-      setTheme(e.detail?.theme || (document.body.getAttribute('data-chrome-theme') === 'light' ? 'light' : 'dark'));
+      setTheme(e.detail?.effective || e.detail?.theme || (document.body.getAttribute('data-chrome-theme') === 'light' ? 'light' : 'dark'));
     };
     window.addEventListener('chrome-theme-changed', handleTheme);
     return () => window.removeEventListener('chrome-theme-changed', handleTheme);
   }, []);
 
   const isLight = theme === 'light';
+  const portalContainer = usePortalContainer();
 
-  const [chartType, setChartType] = useState<string>(() => {
-    return localStorage.getItem('chart_type') || 'candle_solid';
-  });
+  const resolvedChartIdx = resolveActiveChartIdx(activeChartIdx);
+  const readActivePaneChartType = () => {
+    const activeInstanceType = typeof window !== 'undefined'
+      ? (window as any).__active_chart_instance__?.__active_chart_type__
+      : undefined;
+    if (typeof activeInstanceType === 'string' && activeInstanceType) {
+      return activeInstanceType;
+    }
+    return getSavedChartType(resolvedChartIdx, 'candle_solid');
+  };
 
-  // Listen for chart type changes from the top bar dropdown in TickerPenProWidget
+  const [chartType, setChartType] = useState<string>(() => readActivePaneChartType());
+
+  // Sync the active pane's chart type when opening settings, switching layout panes, or receiving scoped changes.
   useEffect(() => {
-    const handleStorage = (e: StorageEvent) => {
-      if (e.key === 'chart_type' && e.newValue) {
-        setChartType(e.newValue);
+    const syncType = () => {
+      const targetIdx = resolveActiveChartIdx(activeChartIdx);
+      const next = getSavedChartType(
+        targetIdx,
+        (typeof window !== 'undefined' ? (window as any).__active_chart_instance__?.__active_chart_type__ : undefined) || 'candle_solid',
+      );
+      setChartType((prev) => (prev !== next ? next : prev));
+    };
+    syncType();
+    const handleChartTypeChanged = (e: Event) => {
+      const detail = (e as CustomEvent<ChartTypeChangedDetail | string>).detail;
+      const targetIdx = resolveActiveChartIdx(activeChartIdx);
+      if (detail && typeof detail === 'object') {
+        if (detail.chartIdx !== undefined && detail.chartIdx !== targetIdx) return;
+        if (detail.chartType) {
+          setChartType(detail.chartType);
+          return;
+        }
+      } else if (typeof detail === 'string' && detail) {
+        setChartType(detail);
+        return;
       }
+      syncType();
     };
-    // Also poll localStorage for same-window changes (StorageEvent only fires cross-tab)
-    const interval = setInterval(() => {
-      const current = localStorage.getItem('chart_type') || 'candle_solid';
-      setChartType(prev => prev !== current ? current : prev);
-    }, 300);
-    window.addEventListener('storage', handleStorage);
+    window.addEventListener('chart-type-changed', handleChartTypeChanged);
+    window.addEventListener('storage', syncType);
     return () => {
-      window.removeEventListener('storage', handleStorage);
-      clearInterval(interval);
+      window.removeEventListener('chart-type-changed', handleChartTypeChanged);
+      window.removeEventListener('storage', syncType);
     };
-  }, []);
+  }, [isSettingsOpen, activeChartIdx]);
 
   // Load saved styles from localStorage on initial render
   const savedStylesObj = (() => {
@@ -376,6 +432,48 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
   // Area chart specific colors
   const [areaLineColor, setAreaLineColor] = useState<string>(() => getSavedStyle('areaLineColor', '#2979ff'));
   const [areaFillColor, setAreaFillColor] = useState<string>(() => getSavedStyle('areaFillColor', '#2979ff'));
+
+  // Volume Footprint settings
+  const [footprintType, setFootprintType] = useState<'buy_sell' | 'delta' | 'total' | 'ladder'>(() => getSavedStyle('footprintType', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintType));
+  const [footprintDisplayStyle, setFootprintDisplayStyle] = useState<'profile' | 'cluster'>(() => getSavedStyle('footprintDisplayStyle', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintDisplayStyle));
+  const [footprintRowSizeMode, setFootprintRowSizeMode] = useState<'auto' | 'manual'>(() => getSavedStyle('footprintRowSizeMode', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintRowSizeMode));
+  const [footprintAtrLength, setFootprintAtrLength] = useState<number>(() => getSavedStyle('footprintAtrLength', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintAtrLength));
+  const [footprintTicksPerRow, setFootprintTicksPerRow] = useState<number>(() => getSavedStyle('footprintTicksPerRow', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintTicksPerRow));
+  const [footprintShowPoc, setFootprintShowPoc] = useState<boolean>(() => getSavedStyle('footprintShowPoc', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowPoc));
+  const [footprintPocColor, setFootprintPocColor] = useState<string>(() => getSavedStyle('footprintPocColor', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintPocColor));
+  const [footprintShowVa, setFootprintShowVa] = useState<boolean>(() => getSavedStyle('footprintShowVa', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowVa));
+  const [footprintVaPercent, setFootprintVaPercent] = useState<number>(() => getSavedStyle('footprintVaPercent', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintVaPercent));
+  const [footprintVaColor, setFootprintVaColor] = useState<string>(() => getSavedStyle('footprintVaColor', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintVaColor));
+  const [footprintShowImbalance, setFootprintShowImbalance] = useState<boolean>(() => getSavedStyle('footprintShowImbalance', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowImbalance));
+  const [footprintImbalancePercent, setFootprintImbalancePercent] = useState<number>(() => getSavedStyle('footprintImbalancePercent', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintImbalancePercent));
+  const [footprintBuyImbalanceColor, setFootprintBuyImbalanceColor] = useState<string>(() => getSavedStyle('footprintBuyImbalanceColor', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintBuyImbalanceColor));
+  const [footprintSellImbalanceColor, setFootprintSellImbalanceColor] = useState<string>(() => getSavedStyle('footprintSellImbalanceColor', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintSellImbalanceColor));
+  const [footprintShowStackedImbalance, setFootprintShowStackedImbalance] = useState<boolean>(() => getSavedStyle('footprintShowStackedImbalance', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowStackedImbalance));
+  const [footprintStackedCount, setFootprintStackedCount] = useState<number>(() => getSavedStyle('footprintStackedCount', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintStackedCount));
+  const [footprintShowSummary, setFootprintShowSummary] = useState<boolean>(() => getSavedStyle('footprintShowSummary', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowSummary));
+  const [footprintShowSummaryTable, setFootprintShowSummaryTable] = useState<boolean>(() => getSavedStyle('footprintShowSummaryTable', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowSummaryTable));
+  const [footprintShowCandle, setFootprintShowCandle] = useState<boolean>(() => getSavedStyle('footprintShowCandle', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowCandle));
+  const [footprintBuyColor, setFootprintBuyColor] = useState<string>(() => getSavedStyle('footprintBuyColor', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintBuyColor));
+  const [footprintSellColor, setFootprintSellColor] = useState<string>(() => getSavedStyle('footprintSellColor', DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintSellColor));
+  // Order Flow chart settings
+  const [orderflowImbalanceMode, setOrderflowImbalanceMode] = useState<'diagonal' | 'horizontal'>(() => getSavedStyle('orderflowImbalanceMode', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowImbalanceMode));
+  const [orderflowRowSizeMode, setOrderflowRowSizeMode] = useState<'auto' | 'manual'>(() => getSavedStyle('orderflowRowSizeMode', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowRowSizeMode));
+  const [orderflowAtrLength, setOrderflowAtrLength] = useState<number>(() => getSavedStyle('orderflowAtrLength', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowAtrLength));
+  const [orderflowTicksPerRow, setOrderflowTicksPerRow] = useState<number>(() => getSavedStyle('orderflowTicksPerRow', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowTicksPerRow));
+  const [orderflowShowNumbers, setOrderflowShowNumbers] = useState<boolean>(() => getSavedStyle('orderflowShowNumbers', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowNumbers));
+  const [orderflowShowProfile, setOrderflowShowProfile] = useState<boolean>(() => getSavedStyle('orderflowShowProfile', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowProfile));
+  const [orderflowShowPoc, setOrderflowShowPoc] = useState<boolean>(() => getSavedStyle('orderflowShowPoc', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowPoc));
+  const [orderflowPocColor, setOrderflowPocColor] = useState<string>(() => getSavedStyle('orderflowPocColor', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowPocColor));
+  const [orderflowShowCandle, setOrderflowShowCandle] = useState<boolean>(() => getSavedStyle('orderflowShowCandle', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowCandle));
+  const [orderflowShowStackedImbalance, setOrderflowShowStackedImbalance] = useState<boolean>(() => getSavedStyle('orderflowShowStackedImbalance', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowStackedImbalance));
+  const [orderflowImbalancePercent, setOrderflowImbalancePercent] = useState<number>(() => getSavedStyle('orderflowImbalancePercent', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowImbalancePercent));
+  const [orderflowStackedCount, setOrderflowStackedCount] = useState<number>(() => getSavedStyle('orderflowStackedCount', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowStackedCount));
+  const [orderflowShowUnfinishedAuction, setOrderflowShowUnfinishedAuction] = useState<boolean>(() => getSavedStyle('orderflowShowUnfinishedAuction', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowUnfinishedAuction));
+  const [orderflowShowDeltaDivergence, setOrderflowShowDeltaDivergence] = useState<boolean>(() => getSavedStyle('orderflowShowDeltaDivergence', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowDeltaDivergence));
+  const [orderflowShowCompositeProfile, setOrderflowShowCompositeProfile] = useState<boolean>(() => getSavedStyle('orderflowShowCompositeProfile', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowCompositeProfile));
+  const [orderflowShowSummaryTable, setOrderflowShowSummaryTable] = useState<boolean>(() => getSavedStyle('orderflowShowSummaryTable', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowSummaryTable));
+  const [orderflowShowDeltaPercent, setOrderflowShowDeltaPercent] = useState<boolean>(() => getSavedStyle('orderflowShowDeltaPercent', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowDeltaPercent));
+  const [orderflowShowLegend, setOrderflowShowLegend] = useState<boolean>(() => getSavedStyle('orderflowShowLegend', DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowLegend));
   const [gridShow, setGridShow] = useState<boolean>(() => getSavedStyle('gridShow', true));
   const [gridHorizontalShow, setGridHorizontalShow] = useState<boolean>(() => getSavedStyle('gridHorizontalShow', true));
   const [gridVerticalShow, setGridVerticalShow] = useState<boolean>(() => getSavedStyle('gridVerticalShow', true));
@@ -485,6 +583,7 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
     candleDownWickColor: '#f23645',
     areaLineColor: '#2979ff',
     areaFillColor: '#2979ff',
+    ...DEFAULT_FOOTPRINT_STYLE_CONFIG,
     gridShow: true,
     gridHorizontalShow: true,
     gridVerticalShow: true,
@@ -580,8 +679,8 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
 
   const handleMasterHeaderMouseDown = (e: React.MouseEvent) => {
     e.stopPropagation();
-    const posX = masterSettingsPos?.x ?? Math.max(10, Math.round(window.innerWidth / 2 - 330));
-    const posY = masterSettingsPos?.y ?? Math.max(10, Math.round(window.innerHeight / 2 - 235));
+    const posX = masterSettingsPos?.x ?? Math.max(10, Math.round(window.innerWidth / 2 - 370));
+    const posY = masterSettingsPos?.y ?? Math.max(10, Math.round(window.innerHeight / 2 - 270));
     masterDragOffsetRef.current = {
       x: e.clientX - posX,
       y: e.clientY - posY
@@ -650,6 +749,45 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
     candleDownWickColor,
     areaLineColor,
     areaFillColor,
+    footprintType,
+    footprintDisplayStyle,
+    footprintRowSizeMode,
+    footprintAtrLength,
+    footprintTicksPerRow,
+    footprintShowPoc,
+    footprintPocColor,
+    footprintShowVa,
+    footprintVaPercent,
+    footprintVaColor,
+    footprintShowImbalance,
+    footprintImbalancePercent,
+    footprintBuyImbalanceColor,
+    footprintSellImbalanceColor,
+    footprintShowStackedImbalance,
+    footprintStackedCount,
+    footprintShowSummary,
+    footprintShowSummaryTable,
+    footprintShowCandle,
+    footprintBuyColor,
+    footprintSellColor,
+    orderflowImbalanceMode,
+    orderflowRowSizeMode,
+    orderflowAtrLength,
+    orderflowTicksPerRow,
+    orderflowShowNumbers,
+    orderflowShowProfile,
+    orderflowShowPoc,
+    orderflowPocColor,
+    orderflowShowCandle,
+    orderflowShowStackedImbalance,
+    orderflowImbalancePercent,
+    orderflowStackedCount,
+    orderflowShowUnfinishedAuction,
+    orderflowShowDeltaDivergence,
+    orderflowShowCompositeProfile,
+    orderflowShowSummaryTable,
+    orderflowShowDeltaPercent,
+    orderflowShowLegend,
     gridShow,
     gridHorizontalShow,
     gridVerticalShow,
@@ -746,6 +884,45 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
     candleDownWickColor,
     areaLineColor,
     areaFillColor,
+    footprintType,
+    footprintDisplayStyle,
+    footprintRowSizeMode,
+    footprintAtrLength,
+    footprintTicksPerRow,
+    footprintShowPoc,
+    footprintPocColor,
+    footprintShowVa,
+    footprintVaPercent,
+    footprintVaColor,
+    footprintShowImbalance,
+    footprintImbalancePercent,
+    footprintBuyImbalanceColor,
+    footprintSellImbalanceColor,
+    footprintShowStackedImbalance,
+    footprintStackedCount,
+    footprintShowSummary,
+    footprintShowSummaryTable,
+    footprintShowCandle,
+    footprintBuyColor,
+    footprintSellColor,
+    orderflowImbalanceMode,
+    orderflowRowSizeMode,
+    orderflowAtrLength,
+    orderflowTicksPerRow,
+    orderflowShowNumbers,
+    orderflowShowProfile,
+    orderflowShowPoc,
+    orderflowPocColor,
+    orderflowShowCandle,
+    orderflowShowStackedImbalance,
+    orderflowImbalancePercent,
+    orderflowStackedCount,
+    orderflowShowUnfinishedAuction,
+    orderflowShowDeltaDivergence,
+    orderflowShowCompositeProfile,
+    orderflowShowSummaryTable,
+    orderflowShowDeltaPercent,
+    orderflowShowLegend,
     gridShow,
     gridHorizontalShow,
     gridVerticalShow,
@@ -834,11 +1011,166 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
   };
 
 
+  const applyStylesFromSource = (source: any) => {
+    const src = { ...stylesRef.current, ...(source || {}) };
+    setCandleUpColor(src.candleUpColor);
+    setCandleDownColor(src.candleDownColor);
+    setCandleUpBorderColor(src.candleUpBorderColor);
+    setCandleDownBorderColor(src.candleDownBorderColor);
+    setCandleUpWickColor(src.candleUpWickColor);
+    setCandleDownWickColor(src.candleDownWickColor);
+    setAreaLineColor(src.areaLineColor);
+    setAreaFillColor(src.areaFillColor);
+    setFootprintType(src.footprintType || DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintType);
+    setFootprintDisplayStyle(src.footprintDisplayStyle || DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintDisplayStyle);
+    setFootprintRowSizeMode(src.footprintRowSizeMode || DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintRowSizeMode);
+    setFootprintAtrLength(src.footprintAtrLength ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintAtrLength);
+    setFootprintTicksPerRow(src.footprintTicksPerRow ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintTicksPerRow);
+    setFootprintShowPoc(src.footprintShowPoc ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowPoc);
+    setFootprintPocColor(src.footprintPocColor || DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintPocColor);
+    setFootprintShowVa(src.footprintShowVa ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowVa);
+    setFootprintVaPercent(src.footprintVaPercent ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintVaPercent);
+    setFootprintVaColor(src.footprintVaColor || DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintVaColor);
+    setFootprintShowImbalance(src.footprintShowImbalance ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowImbalance);
+    setFootprintImbalancePercent(src.footprintImbalancePercent ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintImbalancePercent);
+    setFootprintBuyImbalanceColor(src.footprintBuyImbalanceColor || DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintBuyImbalanceColor);
+    setFootprintSellImbalanceColor(src.footprintSellImbalanceColor || DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintSellImbalanceColor);
+    setFootprintShowStackedImbalance(src.footprintShowStackedImbalance ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowStackedImbalance);
+    setFootprintStackedCount(src.footprintStackedCount ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintStackedCount);
+    setFootprintShowSummary(src.footprintShowSummary ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowSummary);
+    setFootprintShowSummaryTable(src.footprintShowSummaryTable ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowSummaryTable);
+    setFootprintShowCandle(src.footprintShowCandle ?? DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowCandle);
+    setFootprintBuyColor(src.footprintBuyColor || DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintBuyColor);
+    setFootprintSellColor(src.footprintSellColor || DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintSellColor);
+    setOrderflowImbalanceMode(src.orderflowImbalanceMode || DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowImbalanceMode);
+    setOrderflowRowSizeMode(src.orderflowRowSizeMode || DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowRowSizeMode);
+    setOrderflowAtrLength(src.orderflowAtrLength ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowAtrLength);
+    setOrderflowTicksPerRow(src.orderflowTicksPerRow ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowTicksPerRow);
+    setOrderflowShowNumbers(src.orderflowShowNumbers ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowNumbers);
+    setOrderflowShowProfile(src.orderflowShowProfile ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowProfile);
+    setOrderflowShowPoc(src.orderflowShowPoc ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowPoc);
+    setOrderflowPocColor(src.orderflowPocColor || DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowPocColor);
+    setOrderflowShowCandle(src.orderflowShowCandle ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowCandle);
+    setOrderflowShowStackedImbalance(src.orderflowShowStackedImbalance ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowStackedImbalance);
+    setOrderflowImbalancePercent(src.orderflowImbalancePercent ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowImbalancePercent);
+    setOrderflowStackedCount(src.orderflowStackedCount ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowStackedCount);
+    setOrderflowShowUnfinishedAuction(src.orderflowShowUnfinishedAuction ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowUnfinishedAuction);
+    setOrderflowShowDeltaDivergence(src.orderflowShowDeltaDivergence ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowDeltaDivergence);
+    setOrderflowShowCompositeProfile(src.orderflowShowCompositeProfile ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowCompositeProfile);
+    setOrderflowShowSummaryTable(src.orderflowShowSummaryTable ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowSummaryTable);
+    setOrderflowShowDeltaPercent(src.orderflowShowDeltaPercent ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowDeltaPercent);
+    setOrderflowShowLegend(src.orderflowShowLegend ?? DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowLegend);
+    setGridShow(src.gridShow);
+    setGridHorizontalShow(src.gridHorizontalShow);
+    setGridVerticalShow(src.gridVerticalShow);
+    setGridVerticalColor(src.gridVerticalColor);
+    setGridVerticalOpacity(src.gridVerticalOpacity);
+    setGridVerticalStyle(src.gridVerticalStyle);
+    setGridHorizontalColor(src.gridHorizontalColor);
+    setGridHorizontalOpacity(src.gridHorizontalOpacity);
+    setGridHorizontalStyle(src.gridHorizontalStyle);
+    setBgType(src.bgType);
+    setBgColor(src.bgColor);
+    setBgColor2(src.bgColor2 || '#1e222d');
+    setBgOpacity(src.bgOpacity);
+    setCrosshairShow(src.crosshairShow);
+    setCrosshairColor(src.crosshairColor);
+    setCrosshairOpacity(src.crosshairOpacity);
+    setCrosshairStyle(src.crosshairStyle);
+    setCrosshairWidth(src.crosshairWidth);
+    setCrosshairHorizontalShow(src.crosshairHorizontalShow);
+    setCrosshairVerticalShow(src.crosshairVerticalShow);
+    setCrosshairLabelBgColor(src.crosshairLabelBgColor);
+    setCrosshairLabelTextColor(src.crosshairLabelTextColor);
+    setWatermarkType(src.watermarkType);
+    setWatermarkColor(src.watermarkColor);
+    setWatermarkOpacity(src.watermarkOpacity);
+    setWatermarkShowTicker(src.watermarkShowTicker);
+    setWatermarkShowInterval(src.watermarkShowInterval);
+    setWatermarkShowDescription(src.watermarkShowDescription);
+    setWatermarkShowReplay(src.watermarkShowReplay);
+    setScalesTextColor(src.scalesTextColor);
+    setScalesTextSize(src.scalesTextSize);
+    setScalesLineColor(src.scalesLineColor);
+    setScalesLineOpacity(src.scalesLineOpacity);
+    setNavigationVisibility(src.navigationVisibility);
+    setPaneButtonsVisibility(src.paneButtonsVisibility);
+    setMarginTop(src.marginTop);
+    setMarginBottom(src.marginBottom);
+    setMarginRight(src.marginRight);
+    setZoomEnabled(src.zoomEnabled);
+    setScrollEnabled(src.scrollEnabled);
+    setZoomSpeed(src.zoomSpeed);
+
+    // Scales & Lines
+    setScalesCurrencyUnit(src.scalesCurrencyUnit);
+    setScalesModes(src.scalesModes);
+    setScalesLockRatio(src.scalesLockRatio);
+    setScalesLockRatioValue(src.scalesLockRatioValue);
+    setScalesPlacement(src.scalesPlacement);
+    setScalesNoOverlap(src.scalesNoOverlap);
+    setScalesPlusButton(src.scalesPlusButton);
+    setScalesCountdown(src.scalesCountdown);
+    setScalesHighPrice(src.scalesHighPrice);
+    setScalesLowPrice(src.scalesLowPrice);
+    setScalesPriceScaleType(src.scalesPriceScaleType || 'normal');
+    setScalesPriceScaleReverse(!!src.scalesPriceScaleReverse);
+    setScalesSymbolType(src.scalesSymbolType);
+    setScalesSymbolValueType(src.scalesSymbolValueType);
+    setScalesSymbolColor(src.scalesSymbolColor);
+    setScalesPrevClose(src.scalesPrevClose);
+    setScalesPrevCloseColor(src.scalesPrevCloseColor);
+    setScalesIndicators(src.scalesIndicators);
+    setScalesHighLow(src.scalesHighLow);
+    setScalesHighLowColor(src.scalesHighLowColor);
+    setScalesBidAsk(src.scalesBidAsk);
+    setScalesBidColor(src.scalesBidColor);
+    setScalesAskColor(src.scalesAskColor);
+    setScalesDayOfWeek(src.scalesDayOfWeek);
+    setScalesDateFormat(src.scalesDateFormat);
+    setScalesTimeFormat(src.scalesTimeFormat);
+    setScalesSaveLeftEdge(src.scalesSaveLeftEdge);
+    setScalesTimezone(src.scalesTimezone || 'Asia/Kolkata');
+
+    // Status Line
+    setStatusLogo(src.statusLogo);
+    setStatusTitle(src.statusTitle);
+    setStatusTitleType(src.statusTitleType);
+    setStatusMarketStatus(src.statusMarketStatus);
+    setStatusValues(src.statusValues);
+    setStatusBarChange(src.statusBarChange);
+    setStatusVolume(src.statusVolume);
+    setStatusLastDayChange(src.statusLastDayChange);
+    setStatusIndicatorTitles(src.statusIndicatorTitles);
+    setStatusIndicatorInputs(src.statusIndicatorInputs);
+    setStatusIndicatorValues(src.statusIndicatorValues);
+    setStatusIndicatorBg(src.statusIndicatorBg);
+    setStatusIndicatorBgColor(src.statusIndicatorBgColor);
+  };
+
   const handleOpenSettings = () => {
+    announcePanelOpen('chart-settings', 'modal');
     // Save backup of current styles
-    setBackupStyles(stylesRef.current);
+    const baseline = initialStyles ? { ...stylesRef.current, ...initialStyles } : stylesRef.current;
+    if (initialStyles) {
+      applyStylesFromSource(baseline);
+    }
+    setBackupStyles(baseline);
     setIsSettingsOpen(true);
   };
+
+  // Re-hydrate modal fields from the active pane's styles when opening
+  const prevSettingsOpenRef = useRef(false);
+  useEffect(() => {
+    if (isSettingsOpen && !prevSettingsOpenRef.current) {
+      const baseline = initialStyles ? { ...stylesRef.current, ...initialStyles } : stylesRef.current;
+      if (initialStyles) {
+        applyStylesFromSource(baseline);
+      }
+      setBackupStyles(baseline);
+    }
+    prevSettingsOpenRef.current = isSettingsOpen;
+  }, [isSettingsOpen, initialStyles]);
 
   // Listen to open settings event dispatched from the top/bottom custom buttons
   useEffect(() => {
@@ -846,108 +1178,17 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
       handleOpenSettings();
     };
     window.addEventListener('open-custom-settings', handleOpen);
+    const unsubPanels = subscribeCloseOtherPanels('chart-settings', 'modal', () => {
+      setIsSettingsOpen(false);
+    });
     return () => {
       window.removeEventListener('open-custom-settings', handleOpen);
+      unsubPanels();
     };
   }, []);
 
   const handleCancel = () => {
-    // Revert changes back to backup
-    setCandleUpColor(backupStyles.candleUpColor);
-    setCandleDownColor(backupStyles.candleDownColor);
-    setCandleUpBorderColor(backupStyles.candleUpBorderColor);
-    setCandleDownBorderColor(backupStyles.candleDownBorderColor);
-    setCandleUpWickColor(backupStyles.candleUpWickColor);
-    setCandleDownWickColor(backupStyles.candleDownWickColor);
-    setAreaLineColor(backupStyles.areaLineColor);
-    setAreaFillColor(backupStyles.areaFillColor);
-    setGridShow(backupStyles.gridShow);
-    setGridHorizontalShow(backupStyles.gridHorizontalShow);
-    setGridVerticalShow(backupStyles.gridVerticalShow);
-    setGridVerticalColor(backupStyles.gridVerticalColor);
-    setGridVerticalOpacity(backupStyles.gridVerticalOpacity);
-    setGridVerticalStyle(backupStyles.gridVerticalStyle);
-    setGridHorizontalColor(backupStyles.gridHorizontalColor);
-    setGridHorizontalOpacity(backupStyles.gridHorizontalOpacity);
-    setGridHorizontalStyle(backupStyles.gridHorizontalStyle);
-    setBgType(backupStyles.bgType);
-    setBgColor(backupStyles.bgColor);
-    setBgColor2(backupStyles.bgColor2 || '#1e222d');
-    setBgOpacity(backupStyles.bgOpacity);
-    setCrosshairShow(backupStyles.crosshairShow);
-    setCrosshairColor(backupStyles.crosshairColor);
-    setCrosshairOpacity(backupStyles.crosshairOpacity);
-    setCrosshairStyle(backupStyles.crosshairStyle);
-    setCrosshairWidth(backupStyles.crosshairWidth);
-    setCrosshairHorizontalShow(backupStyles.crosshairHorizontalShow);
-    setCrosshairVerticalShow(backupStyles.crosshairVerticalShow);
-    setCrosshairLabelBgColor(backupStyles.crosshairLabelBgColor);
-    setCrosshairLabelTextColor(backupStyles.crosshairLabelTextColor);
-    setWatermarkType(backupStyles.watermarkType);
-    setWatermarkColor(backupStyles.watermarkColor);
-    setWatermarkOpacity(backupStyles.watermarkOpacity);
-    setWatermarkShowTicker(backupStyles.watermarkShowTicker);
-    setWatermarkShowInterval(backupStyles.watermarkShowInterval);
-    setWatermarkShowDescription(backupStyles.watermarkShowDescription);
-    setWatermarkShowReplay(backupStyles.watermarkShowReplay);
-    setScalesTextColor(backupStyles.scalesTextColor);
-    setScalesTextSize(backupStyles.scalesTextSize);
-    setScalesLineColor(backupStyles.scalesLineColor);
-    setScalesLineOpacity(backupStyles.scalesLineOpacity);
-    setNavigationVisibility(backupStyles.navigationVisibility);
-    setPaneButtonsVisibility(backupStyles.paneButtonsVisibility);
-    setMarginTop(backupStyles.marginTop);
-    setMarginBottom(backupStyles.marginBottom);
-    setMarginRight(backupStyles.marginRight);
-    setZoomEnabled(backupStyles.zoomEnabled);
-    setScrollEnabled(backupStyles.scrollEnabled);
-    setZoomSpeed(backupStyles.zoomSpeed);
-    
-    // Scales & Lines
-    setScalesCurrencyUnit(backupStyles.scalesCurrencyUnit);
-    setScalesModes(backupStyles.scalesModes);
-    setScalesLockRatio(backupStyles.scalesLockRatio);
-    setScalesLockRatioValue(backupStyles.scalesLockRatioValue);
-    setScalesPlacement(backupStyles.scalesPlacement);
-    setScalesNoOverlap(backupStyles.scalesNoOverlap);
-    setScalesPlusButton(backupStyles.scalesPlusButton);
-    setScalesCountdown(backupStyles.scalesCountdown);
-    setScalesHighPrice(backupStyles.scalesHighPrice);
-    setScalesLowPrice(backupStyles.scalesLowPrice);
-    setScalesPriceScaleType(backupStyles.scalesPriceScaleType || 'normal');
-    setScalesPriceScaleReverse(!!backupStyles.scalesPriceScaleReverse);
-    setScalesSymbolType(backupStyles.scalesSymbolType);
-    setScalesSymbolValueType(backupStyles.scalesSymbolValueType);
-    setScalesSymbolColor(backupStyles.scalesSymbolColor);
-    setScalesPrevClose(backupStyles.scalesPrevClose);
-    setScalesPrevCloseColor(backupStyles.scalesPrevCloseColor);
-    setScalesIndicators(backupStyles.scalesIndicators);
-    setScalesHighLow(backupStyles.scalesHighLow);
-    setScalesHighLowColor(backupStyles.scalesHighLowColor);
-    setScalesBidAsk(backupStyles.scalesBidAsk);
-    setScalesBidColor(backupStyles.scalesBidColor);
-    setScalesAskColor(backupStyles.scalesAskColor);
-    setScalesDayOfWeek(backupStyles.scalesDayOfWeek);
-    setScalesDateFormat(backupStyles.scalesDateFormat);
-    setScalesTimeFormat(backupStyles.scalesTimeFormat);
-    setScalesSaveLeftEdge(backupStyles.scalesSaveLeftEdge);
-    setScalesTimezone(backupStyles.scalesTimezone || 'Asia/Kolkata');
-
-    // Status Line
-    setStatusLogo(backupStyles.statusLogo);
-    setStatusTitle(backupStyles.statusTitle);
-    setStatusTitleType(backupStyles.statusTitleType);
-    setStatusMarketStatus(backupStyles.statusMarketStatus);
-    setStatusValues(backupStyles.statusValues);
-    setStatusBarChange(backupStyles.statusBarChange);
-    setStatusVolume(backupStyles.statusVolume);
-    setStatusLastDayChange(backupStyles.statusLastDayChange);
-    setStatusIndicatorTitles(backupStyles.statusIndicatorTitles);
-    setStatusIndicatorInputs(backupStyles.statusIndicatorInputs);
-    setStatusIndicatorValues(backupStyles.statusIndicatorValues);
-    setStatusIndicatorBg(backupStyles.statusIndicatorBg);
-    setStatusIndicatorBgColor(backupStyles.statusIndicatorBgColor);
-    
+    applyStylesFromSource(backupStyles);
     setIsSettingsOpen(false);
   };
 
@@ -967,6 +1208,45 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
         candleDownWickColor,
         areaLineColor,
         areaFillColor,
+        footprintType,
+        footprintDisplayStyle,
+        footprintRowSizeMode,
+        footprintAtrLength,
+        footprintTicksPerRow,
+        footprintShowPoc,
+        footprintPocColor,
+        footprintShowVa,
+        footprintVaPercent,
+        footprintVaColor,
+        footprintShowImbalance,
+        footprintImbalancePercent,
+        footprintBuyImbalanceColor,
+        footprintSellImbalanceColor,
+        footprintShowStackedImbalance,
+        footprintStackedCount,
+        footprintShowSummary,
+        footprintShowSummaryTable,
+        footprintShowCandle,
+        footprintBuyColor,
+        footprintSellColor,
+        orderflowImbalanceMode,
+        orderflowRowSizeMode,
+        orderflowAtrLength,
+        orderflowTicksPerRow,
+        orderflowShowNumbers,
+        orderflowShowProfile,
+        orderflowShowPoc,
+        orderflowPocColor,
+        orderflowShowCandle,
+        orderflowShowStackedImbalance,
+        orderflowImbalancePercent,
+        orderflowStackedCount,
+        orderflowShowUnfinishedAuction,
+        orderflowShowDeltaDivergence,
+        orderflowShowCompositeProfile,
+        orderflowShowSummaryTable,
+        orderflowShowDeltaPercent,
+        orderflowShowLegend,
         gridShow,
         gridHorizontalShow,
         gridVerticalShow,
@@ -1050,7 +1330,9 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
         statusIndicatorBg,
         statusIndicatorBgColor
       };
-      localStorage.setItem('__custom_settings_styles__', JSON.stringify(stylesToSave));
+      if (syncSettings !== false) {
+        localStorage.setItem('__custom_settings_styles__', JSON.stringify(stylesToSave));
+      }
     } catch (e) {
       console.warn('Error saving styles to localStorage', e);
     }
@@ -1063,6 +1345,45 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
     setCandleDownBorderColor('#f23645');
     setCandleUpWickColor('#089981');
     setCandleDownWickColor('#f23645');
+    setFootprintType(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintType);
+    setFootprintDisplayStyle(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintDisplayStyle);
+    setFootprintRowSizeMode(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintRowSizeMode);
+    setFootprintAtrLength(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintAtrLength);
+    setFootprintTicksPerRow(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintTicksPerRow);
+    setFootprintShowPoc(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowPoc);
+    setFootprintPocColor(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintPocColor);
+    setFootprintShowVa(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowVa);
+    setFootprintVaPercent(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintVaPercent);
+    setFootprintVaColor(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintVaColor);
+    setFootprintShowImbalance(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowImbalance);
+    setFootprintImbalancePercent(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintImbalancePercent);
+    setFootprintBuyImbalanceColor(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintBuyImbalanceColor);
+    setFootprintSellImbalanceColor(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintSellImbalanceColor);
+    setFootprintShowStackedImbalance(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowStackedImbalance);
+    setFootprintStackedCount(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintStackedCount);
+    setFootprintShowSummary(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowSummary);
+    setFootprintShowSummaryTable(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowSummaryTable);
+    setFootprintShowCandle(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintShowCandle);
+    setFootprintBuyColor(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintBuyColor);
+    setFootprintSellColor(DEFAULT_FOOTPRINT_STYLE_CONFIG.footprintSellColor);
+    setOrderflowImbalanceMode(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowImbalanceMode);
+    setOrderflowRowSizeMode(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowRowSizeMode);
+    setOrderflowAtrLength(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowAtrLength);
+    setOrderflowTicksPerRow(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowTicksPerRow);
+    setOrderflowShowNumbers(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowNumbers);
+    setOrderflowShowProfile(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowProfile);
+    setOrderflowShowPoc(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowPoc);
+    setOrderflowPocColor(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowPocColor);
+    setOrderflowShowCandle(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowCandle);
+    setOrderflowShowStackedImbalance(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowStackedImbalance);
+    setOrderflowImbalancePercent(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowImbalancePercent);
+    setOrderflowStackedCount(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowStackedCount);
+    setOrderflowShowUnfinishedAuction(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowUnfinishedAuction);
+    setOrderflowShowDeltaDivergence(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowDeltaDivergence);
+    setOrderflowShowCompositeProfile(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowCompositeProfile);
+    setOrderflowShowSummaryTable(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowSummaryTable);
+    setOrderflowShowDeltaPercent(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowDeltaPercent);
+    setOrderflowShowLegend(DEFAULT_ORDERFLOW_STYLE_CONFIG.orderflowShowLegend);
     setBgType('gradient');
     setBgColor('#131722');
     setBgColor2('#1e222d');
@@ -1093,7 +1414,11 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
     if (onApply && stylesRef.current) {
       onApply(stylesRef.current);
     }
-    window.dispatchEvent(new CustomEvent('chart-styles-changed', { detail: stylesRef.current }));
+    window.dispatchEvent(new CustomEvent('chart-styles-changed', {
+      detail: syncSettings === false
+        ? { chartIdx: resolvedChartIdx, paneScoped: true, styles: stylesRef.current }
+        : stylesRef.current,
+    }));
   };
 
   const finalHandleCancel = () => {
@@ -1103,10 +1428,14 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
 
   if (!isSettingsOpen) return null;
 
-          const masterPos = masterSettingsPos || {
-          x: Math.max(10, Math.round(window.innerWidth / 2 - 330)),
-          y: Math.max(10, Math.round(window.innerHeight / 2 - 235))
+        const modalWidth = 740;
+        const modalHeight = 540;
+        const masterPos = masterSettingsPos || {
+          x: Math.max(10, Math.round(window.innerWidth / 2 - modalWidth / 2)),
+          y: Math.max(10, Math.round(window.innerHeight / 2 - modalHeight / 2))
         };
+
+        if (!portalContainer) return null;
 
         return createPortal(
           <div 
@@ -1119,7 +1448,7 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
               bottom: 0,
               backgroundColor: 'rgba(0, 0, 0, 0.4)',
               backdropFilter: 'blur(6px)',
-              zIndex: 100001,
+              zIndex: 200000,
               pointerEvents: 'auto'
             }}
           >
@@ -1131,8 +1460,11 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
                 position: 'fixed',
                 left: `${masterPos.x}px`,
                 top: `${masterPos.y}px`,
-                width: '660px',
-                height: '470px',
+                width: `${modalWidth}px`,
+                height: `${modalHeight}px`,
+                maxWidth: 'calc(100vw - 20px)',
+                maxHeight: 'calc(100vh - 20px)',
+                transition: 'width 0.16s ease, height 0.16s ease',
                 backgroundColor: isLight ? '#ffffff' : '#161720',
                 border: isLight ? '1px solid #e0e3eb' : '1px solid rgba(255, 255, 255, 0.12)',
                 borderRadius: '12px',
@@ -1197,7 +1529,7 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
               </div>
 
             {/* Content Body */}
-            <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
+            <div style={{ display: 'flex', flex: 1, minHeight: 0, overflow: 'hidden' }}>
               {/* Left Sidebar */}
               <div style={{
                 width: '180px',
@@ -1457,56 +1789,293 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
                   </svg>
                   Logs
                 </button>
-
-                <div style={{ height: '1px', backgroundColor: isLight ? '#e0e3eb' : 'rgba(255,255,255,0.06)', margin: '8px 16px' }} />
-
-                <button 
-                  onClick={() => {
-                    setIsSettingsOpen(false);
-                    window.dispatchEvent(new CustomEvent('open-market-connection-modal'));
-                  }}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '12px',
-                    padding: '11px 20px',
-                    background: 'transparent',
-                    border: 'none',
-                    borderLeft: '3px solid transparent',
-                    color: isLight ? '#2962ff' : '#00b0ff',
-                    textAlign: 'left',
-                    cursor: 'pointer',
-                    fontSize: '13px',
-                    fontWeight: 600,
-                    transition: 'all 0.15s ease',
-                    width: '100%',
-                    outline: 'none',
-                    paddingLeft: '17px'
-                  }}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.background = isLight ? '#e4e8f0' : 'rgba(41, 98, 255, 0.1)';
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.background = 'transparent';
-                  }}
-                >
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
-                    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-                  </svg>
-                  Market Feeds & Webhooks
-                </button>
               </div>
 
               {/* Right Panel Contents */}
-              <div style={{ flex: 1, padding: '24px 30px', overflowY: activeTab === 'logs' ? 'hidden' : 'auto', display: activeTab === 'logs' ? 'flex' : 'block', flexDirection: 'column', backgroundColor: isLight ? '#ffffff' : 'transparent' }}>
+              <div
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  minHeight: 0,
+                  padding: activeTab === 'shortcuts' ? '14px 18px' : '24px 30px',
+                  overflowY: activeTab === 'logs' || activeTab === 'shortcuts' ? 'hidden' : 'auto',
+                  display: activeTab === 'logs' || activeTab === 'shortcuts' ? 'flex' : 'block',
+                  flexDirection: 'column',
+                  backgroundColor: isLight ? '#ffffff' : 'transparent'
+                }}
+              >
                 {activeTab === 'symbol' && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
                     <div style={{ fontSize: '11px', fontWeight: 600, color: isLight ? '#787b86' : '#868993', letterSpacing: '0.08em', textTransform: 'uppercase' }}>
-                      {chartType === 'area' ? 'Area' : chartType === 'ohlc' ? 'OHLC Bars' : chartType === 'line' ? 'Line' : chartType === 'heikin_ashi' ? 'Heikin Ashi' : ['candle_stroke', 'candle_up_stroke', 'candle_down_stroke'].includes(chartType) ? 'Hollow Candles' : 'Candles'}
+                      {chartType === 'area' ? 'Area' : chartType === 'ohlc' ? 'OHLC Bars' : chartType === 'line' ? 'Line' : chartType === 'heikin_ashi' ? 'Heikin Ashi' : chartType === 'footprint' ? 'Volume Footprint' : chartType === 'orderflow' ? 'Order Flow' : ['candle_stroke', 'candle_up_stroke', 'candle_down_stroke'].includes(chartType) ? 'Hollow Candles' : 'Candles'}
                     </div>
                     
-                    {/* Dynamic color pickers based on chart type */}
+                    {/* Dynamic color pickers / Volume Footprint & Order Flow controls based on chart type */}
                     {(() => {
+                      if (chartType === 'orderflow') {
+                        return (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <span style={{ fontSize: '13px', color: isLight ? '#131722' : '#d1d4dc', fontWeight: 500 }}>Imbalance mode</span>
+                              <CustomSelect
+                                value={orderflowImbalanceMode}
+                                options={[
+                                  { value: 'diagonal', label: 'Diagonal' },
+                                  { value: 'horizontal', label: 'Horizontal' }
+                                ]}
+                                onChange={(val) => setOrderflowImbalanceMode(val)}
+                                width="150px"
+                              />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <span style={{ fontSize: '13px', color: isLight ? '#131722' : '#d1d4dc', fontWeight: 500 }}>Row size</span>
+                              <CustomSelect
+                                value={orderflowRowSizeMode}
+                                options={[
+                                  { value: 'auto', label: 'Auto (ATR)' },
+                                  { value: 'manual', label: 'Manual (Ticks)' }
+                                ]}
+                                onChange={(val) => setOrderflowRowSizeMode(val)}
+                                width="150px"
+                              />
+                            </div>
+
+                            {orderflowRowSizeMode === 'auto' ? (
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                                <span style={{ fontSize: '13px', color: isLight ? '#131722' : '#d1d4dc', fontWeight: 500 }}>ATR length</span>
+                                <CustomNumberInput
+                                  value={orderflowAtrLength}
+                                  min={2}
+                                  max={100}
+                                  onChange={(val) => setOrderflowAtrLength(val)}
+                                  width="86px"
+                                  suffix="bars"
+                                />
+                              </div>
+                            ) : (
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                                <span style={{ fontSize: '13px', color: isLight ? '#131722' : '#d1d4dc', fontWeight: 500 }}>Ticks per row</span>
+                                <CustomNumberInput
+                                  value={orderflowTicksPerRow}
+                                  min={1}
+                                  max={10000}
+                                  onChange={(val) => setOrderflowTicksPerRow(val)}
+                                  width="86px"
+                                  suffix="ticks"
+                                />
+                              </div>
+                            )}
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={orderflowShowNumbers} onChange={setOrderflowShowNumbers} label="Bid x Ask numbers" />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={orderflowShowProfile} onChange={setOrderflowShowProfile} label="Volume profile" />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={orderflowShowPoc} onChange={setOrderflowShowPoc} label="POC bar highlight" />
+                              <ColorPicker color={orderflowPocColor} onChange={setOrderflowPocColor} />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={orderflowShowCandle} onChange={setOrderflowShowCandle} label="Candle" />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={orderflowShowStackedImbalance} onChange={setOrderflowShowStackedImbalance} label="Stacked imbalances" />
+                              {orderflowShowStackedImbalance && (
+                                <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                                  <CustomNumberInput
+                                    value={orderflowImbalancePercent}
+                                    min={100}
+                                    max={1000}
+                                    onChange={(val) => setOrderflowImbalancePercent(val)}
+                                    width="72px"
+                                    suffix="%"
+                                  />
+                                  <CustomNumberInput
+                                    value={orderflowStackedCount}
+                                    min={2}
+                                    max={8}
+                                    onChange={(val) => setOrderflowStackedCount(val)}
+                                    width="64px"
+                                    suffix="rows"
+                                  />
+                                </div>
+                              )}
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={orderflowShowUnfinishedAuction} onChange={setOrderflowShowUnfinishedAuction} label="Unfinished auction" />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={orderflowShowDeltaDivergence} onChange={setOrderflowShowDeltaDivergence} label="Delta divergence" />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={orderflowShowCompositeProfile} onChange={setOrderflowShowCompositeProfile} label="Composite profile" />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={orderflowShowSummaryTable} onChange={setOrderflowShowSummaryTable} label="Summary info table" />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={orderflowShowDeltaPercent} onChange={setOrderflowShowDeltaPercent} label="Delta % row" />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={orderflowShowLegend} onChange={setOrderflowShowLegend} label="Legend" />
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      if (chartType === 'footprint') {
+                        return (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <span style={{ fontSize: '13px', color: isLight ? '#131722' : '#d1d4dc', fontWeight: 500 }}>Type</span>
+                              <CustomSelect
+                                value={footprintType}
+                                options={[
+                                  { value: 'buy_sell', label: 'Buy and sell' },
+                                  { value: 'delta', label: 'Delta' },
+                                  { value: 'total', label: 'Total' },
+                                  { value: 'ladder', label: 'Ladder' }
+                                ]}
+                                onChange={(val) => setFootprintType(val)}
+                                width="150px"
+                              />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <span style={{ fontSize: '13px', color: isLight ? '#131722' : '#d1d4dc', fontWeight: 500 }}>Display style</span>
+                              <CustomSelect
+                                value={footprintDisplayStyle}
+                                options={[
+                                  { value: 'profile', label: 'Profile' },
+                                  { value: 'cluster', label: 'Cluster' }
+                                ]}
+                                onChange={(val) => setFootprintDisplayStyle(val)}
+                                width="150px"
+                              />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <span style={{ fontSize: '13px', color: isLight ? '#131722' : '#d1d4dc', fontWeight: 500 }}>Row size</span>
+                              <CustomSelect
+                                value={footprintRowSizeMode}
+                                options={[
+                                  { value: 'auto', label: 'Auto (ATR)' },
+                                  { value: 'manual', label: 'Manual (Ticks)' }
+                                ]}
+                                onChange={(val) => setFootprintRowSizeMode(val)}
+                                width="150px"
+                              />
+                            </div>
+
+                            {footprintRowSizeMode === 'auto' ? (
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                                <span style={{ fontSize: '13px', color: isLight ? '#131722' : '#d1d4dc', fontWeight: 500 }}>ATR length</span>
+                                <CustomNumberInput
+                                  value={footprintAtrLength}
+                                  min={2}
+                                  max={100}
+                                  onChange={(val) => setFootprintAtrLength(val)}
+                                  width="86px"
+                                  suffix="bars"
+                                />
+                              </div>
+                            ) : (
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                                <span style={{ fontSize: '13px', color: isLight ? '#131722' : '#d1d4dc', fontWeight: 500 }}>Ticks per row</span>
+                                <CustomNumberInput
+                                  value={footprintTicksPerRow}
+                                  min={1}
+                                  max={10000}
+                                  onChange={(val) => setFootprintTicksPerRow(val)}
+                                  width="86px"
+                                  suffix="ticks"
+                                />
+                              </div>
+                            )}
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <span style={{ fontSize: '13px', color: isLight ? '#131722' : '#d1d4dc', fontWeight: 500 }}>Buy / Sell colors</span>
+                              <div style={{ display: 'flex', gap: '8px' }}>
+                                <ColorPicker color={footprintBuyColor} onChange={setFootprintBuyColor} />
+                                <ColorPicker color={footprintSellColor} onChange={setFootprintSellColor} />
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={footprintShowPoc} onChange={setFootprintShowPoc} label="Point of Control (POC)" />
+                              <ColorPicker color={footprintPocColor} onChange={setFootprintPocColor} />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={footprintShowVa} onChange={setFootprintShowVa} label="Value Area (VA)" />
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                <CustomNumberInput
+                                  value={footprintVaPercent}
+                                  min={10}
+                                  max={95}
+                                  onChange={(val) => setFootprintVaPercent(val)}
+                                  width="76px"
+                                  suffix="%"
+                                />
+                                <ColorPicker color={footprintVaColor} onChange={setFootprintVaColor} />
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={footprintShowImbalance} onChange={setFootprintShowImbalance} label="Imbalances" />
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                <CustomNumberInput
+                                  value={footprintImbalancePercent}
+                                  min={100}
+                                  max={1000}
+                                  onChange={(val) => setFootprintImbalancePercent(val)}
+                                  width="82px"
+                                  suffix="%"
+                                />
+                                <ColorPicker color={footprintBuyImbalanceColor} onChange={setFootprintBuyImbalanceColor} />
+                                <ColorPicker color={footprintSellImbalanceColor} onChange={setFootprintSellImbalanceColor} />
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={footprintShowStackedImbalance} onChange={setFootprintShowStackedImbalance} label="Stacked imbalances" />
+                              <CustomNumberInput
+                                value={footprintStackedCount}
+                                min={2}
+                                max={10}
+                                onChange={(val) => setFootprintStackedCount(val)}
+                                width="76px"
+                                suffix="rows"
+                              />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={footprintShowSummary} onChange={setFootprintShowSummary} label="Bar delta summary" />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={footprintShowSummaryTable} onChange={setFootprintShowSummaryTable} label="Summary info table" />
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <CustomCheckbox checked={footprintShowCandle} onChange={setFootprintShowCandle} label="Center candle" />
+                            </div>
+                          </div>
+                        );
+                      }
+
                       if (['candle_stroke', 'candle_up_stroke', 'candle_down_stroke'].includes(chartType)) {
                         // Hollow Candles: selecting color in one box changes the other box to none/transparent.
                         // If both boxes are none/transparent, then neither has body (pure hollow).
@@ -1522,37 +2091,32 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
                         const upBodyColor = chartType === 'candle_down_stroke' ? candleUpColor : 'transparent';
                         const downBodyColor = chartType === 'candle_up_stroke' ? candleDownColor : 'transparent';
 
+                        const applyHollowVariant = (variant: 'candle_stroke' | 'candle_up_stroke' | 'candle_down_stroke') => {
+                          const targetIdx = resolveActiveChartIdx(activeChartIdx);
+                          setChartType(variant);
+                          saveChartType(targetIdx, variant);
+                          dispatchChartTypeChanged(targetIdx, variant);
+                        };
+
                         const handleUpBodyColorChange = (newColor: string) => {
                           if (isColorTransparent(newColor)) {
                             // Turn off body -> both don't have body
-                            setChartType('candle_stroke');
-                            localStorage.setItem('chart_type', 'candle_stroke');
-                            localStorage.setItem('hollow_candle_type', 'candle_stroke');
-                            window.dispatchEvent(new CustomEvent('chart-type-changed', { detail: 'candle_stroke' }));
+                            applyHollowVariant('candle_stroke');
                           } else {
                             // Up candle has body, Down candle changes to none
                             setCandleUpColor(newColor);
-                            setChartType('candle_down_stroke');
-                            localStorage.setItem('chart_type', 'candle_down_stroke');
-                            localStorage.setItem('hollow_candle_type', 'candle_down_stroke');
-                            window.dispatchEvent(new CustomEvent('chart-type-changed', { detail: 'candle_down_stroke' }));
+                            applyHollowVariant('candle_down_stroke');
                           }
                         };
 
                         const handleDownBodyColorChange = (newColor: string) => {
                           if (isColorTransparent(newColor)) {
                             // Turn off body -> both don't have body
-                            setChartType('candle_stroke');
-                            localStorage.setItem('chart_type', 'candle_stroke');
-                            localStorage.setItem('hollow_candle_type', 'candle_stroke');
-                            window.dispatchEvent(new CustomEvent('chart-type-changed', { detail: 'candle_stroke' }));
+                            applyHollowVariant('candle_stroke');
                           } else {
                             // Down candle has body, Up candle changes to none
                             setCandleDownColor(newColor);
-                            setChartType('candle_up_stroke');
-                            localStorage.setItem('chart_type', 'candle_up_stroke');
-                            localStorage.setItem('hollow_candle_type', 'candle_up_stroke');
-                            window.dispatchEvent(new CustomEvent('chart-type-changed', { detail: 'candle_up_stroke' }));
+                            applyHollowVariant('candle_up_stroke');
                           }
                         };
 
@@ -1605,7 +2169,7 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
                       } else if (chartType === 'ohlc') {
                         // OHLC: just bar up/down colors
                         colorRows.push({ label: 'Bars', upColor: candleUpColor, downColor: candleDownColor, onUpChange: setCandleUpColor, onDownChange: setCandleDownColor });
-                      } else if (['volume_profile', 'market_profile', 'footprint'].includes(chartType)) {
+                      } else if (['volume_profile', 'market_profile'].includes(chartType)) {
                         // Profile overlays: profile fill colors
                         colorRows.push({ label: 'Profile Bull', upColor: candleUpColor, onUpChange: setCandleUpColor });
                         colorRows.push({ label: 'Profile Bear', upColor: candleDownColor, onUpChange: setCandleDownColor });
@@ -2384,7 +2948,7 @@ export const ChartSettingsModal: React.FC<ChartSettingsModalProps> = ({ isOpen: 
             </div>
           </div>
         </div>,
-        document.body
+        portalContainer
       );
 };
 

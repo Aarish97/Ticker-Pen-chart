@@ -358,17 +358,40 @@ kcFiles.forEach(kcPath => {
       }
       // 4.1. Patch YAxisWidget update rendering order to bring the live price label to the absolute foreground (on top of drawings)
       const minUpdateRegex = /e\.prototype\.updateMain=function\(t\)\{this\._yAxisView\.draw\(t\);var\s+e=this\.getPane\(\);\(e\.isDefaultYAxis\(this\._yAxis\.id\)\|\|e\.isManualYAxis\(this\._yAxis\.id\)\)&&this\.getAxisComponent\(\)\.isInCandle\(\)&&this\._candleLastPriceLabelView\.draw\(t\),this\._indicatorLastValueView\.draw\(t\)\},e\.prototype\.updateOverlay=function\(t\)\{this\._overlayYAxisView\.draw\(t\),this\._crosshairHorizontalLabelView\.draw\(t\)\}/;
-      const minPrevPatched = 'e.prototype.updateMain=function(t){this._yAxisView.draw(t),this._indicatorLastValueView.draw(t)},e.prototype.updateOverlay=function(t){var e=this.getPane();(e.isDefaultYAxis(this._yAxis.id)||e.isManualYAxis(this._yAxis.id))&&this.getAxisComponent().isInCandle()&&this._candleLastPriceLabelView.draw(t),this._overlayYAxisView.draw(t),this._crosshairHorizontalLabelView.draw(t)}';
-      const minReplacement = 'e.prototype.updateMain=function(t){this._yAxisView.draw(t),this._indicatorLastValueView.draw(t)},e.prototype.updateOverlay=function(t){this._overlayYAxisView.draw(t),this._crosshairHorizontalLabelView.draw(t);var e=this.getPane();(e.isDefaultYAxis(this._yAxis.id)||e.isManualYAxis(this._yAxis.id))&&this.getAxisComponent().isInCandle()&&this._candleLastPriceLabelView.draw(t)}';
+      const minPrevPatched1 = 'e.prototype.updateMain=function(t){this._yAxisView.draw(t),this._indicatorLastValueView.draw(t)},e.prototype.updateOverlay=function(t){var e=this.getPane();(e.isDefaultYAxis(this._yAxis.id)||e.isManualYAxis(this._yAxis.id))&&this.getAxisComponent().isInCandle()&&this._candleLastPriceLabelView.draw(t),this._overlayYAxisView.draw(t),this._crosshairHorizontalLabelView.draw(t)}';
+      const minPrevPatched2 = 'e.prototype.updateMain=function(t){this._yAxisView.draw(t),this._indicatorLastValueView.draw(t)},e.prototype.updateOverlay=function(t){this._overlayYAxisView.draw(t),this._crosshairHorizontalLabelView.draw(t);var e=this.getPane();(e.isDefaultYAxis(this._yAxis.id)||e.isManualYAxis(this._yAxis.id))&&this.getAxisComponent().isInCandle()&&this._candleLastPriceLabelView.draw(t)}';
+      const minPrevPatched3 = 'e.prototype.updateMain=function(t){this._yAxisView.draw(t),this._indicatorLastValueView.draw(t)},e.prototype.updateOverlay=function(t){var e=this.getPane(),i=e.getChart().getChartStore(),n=i&&"function"==typeof i.getHoverOverlayInfo?i.getHoverOverlayInfo():null,r=n&&n.overlay&&n.overlay.visible&&(!n.paneId||n.paneId===e.getId())?n.overlay:null;this._overlayYAxisView&&(this._overlayYAxisView.__skipOverlayId=r?r.id:null),this._overlayYAxisView.draw(t),this._overlayYAxisView&&(this._overlayYAxisView.__skipOverlayId=null),this._crosshairHorizontalLabelView.draw(t),(e.isDefaultYAxis(this._yAxis.id)||e.isManualYAxis(this._yAxis.id))&&this.getAxisComponent().isInCandle()&&this._candleLastPriceLabelView.draw(t),r&&this._overlayYAxisView&&"function"==typeof this._overlayYAxisView._drawOverlay&&this._overlayYAxisView._drawOverlay(t,r)}';
+      const minPrevPatched4 = 'e.prototype.updateMain=function(t){this._yAxisView.draw(t),this._indicatorLastValueView.draw(t)},e.prototype.updateOverlay=function(t){var e=this.getPane(),i=e.getChart().getChartStore(),n=i&&"function"==typeof i.getHoverOverlayInfo?i.getHoverOverlayInfo():null,r=n&&n.overlay&&n.overlay.visible&&(!n.paneId||n.paneId===e.getId())?n.overlay:null;this._overlayYAxisView&&(this._overlayYAxisView.__skipOverlayId=r?r.id:null),this._overlayYAxisView.draw(t),this._overlayYAxisView&&(this._overlayYAxisView.__skipOverlayId=null),(e.isDefaultYAxis(this._yAxis.id)||e.isManualYAxis(this._yAxis.id))&&this.getAxisComponent().isInCandle()&&this._candleLastPriceLabelView.draw(t),this._crosshairHorizontalLabelView.draw(t),r&&this._overlayYAxisView&&"function"==typeof this._overlayYAxisView._drawOverlay&&this._overlayYAxisView._drawOverlay(t,r)}';
+      const minReplacement = 'e.prototype.updateMain=function(t){this._yAxisView.draw(t),this._indicatorLastValueView.draw(t)},e.prototype.updateOverlay=function(t){this._overlayYAxisView.draw(t);var e=this.getPane();(e.isDefaultYAxis(this._yAxis.id)||e.isManualYAxis(this._yAxis.id))&&this.getAxisComponent().isInCandle()&&this._candleLastPriceLabelView.draw(t),this._crosshairHorizontalLabelView.draw(t)}';
 
       if (minUpdateRegex.test(content)) {
         content = content.replace(minUpdateRegex, minReplacement);
         modified = true;
         console.log(`Successfully patched: YAxisWidget updateMain/updateOverlay drawing order in ${fileName}`);
-      } else if (content.includes(minPrevPatched)) {
-        content = content.replace(minPrevPatched, minReplacement);
+      } else if (content.includes(minPrevPatched4)) {
+        content = content.replace(minPrevPatched4, minReplacement);
+        modified = true;
+        console.log(`Successfully updated: YAxisWidget live price & cursor order in ${fileName}`);
+      } else if (content.includes(minPrevPatched3)) {
+        content = content.replace(minPrevPatched3, minReplacement);
+        modified = true;
+        console.log(`Successfully updated: YAxisWidget crosshair label above live price in ${fileName}`);
+      } else if (content.includes(minPrevPatched2)) {
+        content = content.replace(minPrevPatched2, minReplacement);
+        modified = true;
+        console.log(`Successfully updated: YAxisWidget updateMain/updateOverlay hover priority in ${fileName}`);
+      } else if (content.includes(minPrevPatched1)) {
+        content = content.replace(minPrevPatched1, minReplacement);
         modified = true;
         console.log(`Successfully updated: YAxisWidget updateMain/updateOverlay drawing order (from previous patch) in ${fileName}`);
+      }
+
+      const minOverlayDrawImpPatched = 'e.prototype.drawImp=function(t){var e=this;this.getCompleteOverlays().forEach((function(i){i.visible&&i.id!==e.__skipOverlayId&&e._drawOverlay(t,i)}));var i=this.getProgressOverlay();f(i)&&i.visible&&i.id!==this.__skipOverlayId&&this._drawOverlay(t,i)}';
+      const minOverlayDrawImpClean = 'e.prototype.drawImp=function(t){var e=this;this.getCompleteOverlays().forEach((function(i){i.visible&&e._drawOverlay(t,i)}));var i=this.getProgressOverlay();f(i)&&i.visible&&this._drawOverlay(t,i)}';
+      if (content.includes(minOverlayDrawImpPatched)) {
+        content = content.replace(minOverlayDrawImpPatched, minOverlayDrawImpClean);
+        modified = true;
+        console.log(`Successfully restored: OverlayView drawImp in ${fileName}`);
       }
 
       // 4.1b. Patch CandleLastPriceLabelView.prototype.drawImp for full-width sharp edge design across Y-axis scale
@@ -782,7 +805,7 @@ kcFiles.forEach(kcPath => {
         this._crosshairHorizontalLabelView.draw(ctx);
     };`;
 
-      const replacementStr = `    YAxisWidget.prototype.updateMain = function (ctx) {
+      const prevPatchedStr2 = `    YAxisWidget.prototype.updateMain = function (ctx) {
         this._yAxisView.draw(ctx);
         this._indicatorLastValueView.draw(ctx);
     };
@@ -796,14 +819,126 @@ kcFiles.forEach(kcPath => {
         }
     };`;
 
+      const prevPatchedStr3 = `    YAxisWidget.prototype.updateMain = function (ctx) {
+        this._yAxisView.draw(ctx);
+        this._indicatorLastValueView.draw(ctx);
+    };
+    YAxisWidget.prototype.updateOverlay = function (ctx) {
+        var pane = this.getPane();
+        var chart = pane.getChart();
+        var chartStore = chart.getChartStore();
+        var hoverInfo = chartStore && typeof chartStore.getHoverOverlayInfo === 'function' ? chartStore.getHoverOverlayInfo() : null;
+        var hoveredOverlay = (hoverInfo && hoverInfo.overlay && hoverInfo.overlay.visible && (!hoverInfo.paneId || hoverInfo.paneId === pane.getId())) ? hoverInfo.overlay : null;
+        if (this._overlayYAxisView) {
+            this._overlayYAxisView.__skipOverlayId = hoveredOverlay ? hoveredOverlay.id : null;
+        }
+        this._overlayYAxisView.draw(ctx);
+        if (this._overlayYAxisView) {
+            this._overlayYAxisView.__skipOverlayId = null;
+        }
+        this._crosshairHorizontalLabelView.draw(ctx);
+        var isCandleLastPriceLabelVisibleYAxis = pane.isDefaultYAxis(this._yAxis.id) || pane.isManualYAxis(this._yAxis.id);
+        if (isCandleLastPriceLabelVisibleYAxis && this.getAxisComponent().isInCandle()) {
+            this._candleLastPriceLabelView.draw(ctx);
+        }
+        if (hoveredOverlay && this._overlayYAxisView && typeof this._overlayYAxisView._drawOverlay === 'function') {
+            this._overlayYAxisView._drawOverlay(ctx, hoveredOverlay);
+        }
+    };`;
+
+      const prevPatchedStr4 = `    YAxisWidget.prototype.updateMain = function (ctx) {
+        this._yAxisView.draw(ctx);
+        this._indicatorLastValueView.draw(ctx);
+    };
+    YAxisWidget.prototype.updateOverlay = function (ctx) {
+        var pane = this.getPane();
+        var chart = pane.getChart();
+        var chartStore = chart.getChartStore();
+        var hoverInfo = chartStore && typeof chartStore.getHoverOverlayInfo === 'function' ? chartStore.getHoverOverlayInfo() : null;
+        var hoveredOverlay = (hoverInfo && hoverInfo.overlay && hoverInfo.overlay.visible && (!hoverInfo.paneId || hoverInfo.paneId === pane.getId())) ? hoverInfo.overlay : null;
+        if (this._overlayYAxisView) {
+            this._overlayYAxisView.__skipOverlayId = hoveredOverlay ? hoveredOverlay.id : null;
+        }
+        this._overlayYAxisView.draw(ctx);
+        if (this._overlayYAxisView) {
+            this._overlayYAxisView.__skipOverlayId = null;
+        }
+        var isCandleLastPriceLabelVisibleYAxis = pane.isDefaultYAxis(this._yAxis.id) || pane.isManualYAxis(this._yAxis.id);
+        if (isCandleLastPriceLabelVisibleYAxis && this.getAxisComponent().isInCandle()) {
+            this._candleLastPriceLabelView.draw(ctx);
+        }
+        this._crosshairHorizontalLabelView.draw(ctx);
+        if (hoveredOverlay && this._overlayYAxisView && typeof this._overlayYAxisView._drawOverlay === 'function') {
+            this._overlayYAxisView._drawOverlay(ctx, hoveredOverlay);
+        }
+    };`;
+
+      const replacementStr = `    YAxisWidget.prototype.updateMain = function (ctx) {
+        this._yAxisView.draw(ctx);
+        this._indicatorLastValueView.draw(ctx);
+    };
+    YAxisWidget.prototype.updateOverlay = function (ctx) {
+        this._overlayYAxisView.draw(ctx);
+        var pane = this.getPane();
+        var isCandleLastPriceLabelVisibleYAxis = pane.isDefaultYAxis(this._yAxis.id) || pane.isManualYAxis(this._yAxis.id);
+        if (isCandleLastPriceLabelVisibleYAxis && this.getAxisComponent().isInCandle()) {
+            this._candleLastPriceLabelView.draw(ctx);
+        }
+        this._crosshairHorizontalLabelView.draw(ctx);
+    };`;
+
       if (content.includes(targetStr)) {
         content = content.replace(targetStr, replacementStr);
         modified = true;
         console.log(`Successfully patched: YAxisWidget updateMain/updateOverlay drawing order in ${fileName}`);
+      } else if (content.includes(prevPatchedStr4)) {
+        content = content.replace(prevPatchedStr4, replacementStr);
+        modified = true;
+        console.log(`Successfully updated: YAxisWidget live price & cursor order in ${fileName}`);
+      } else if (content.includes(prevPatchedStr3)) {
+        content = content.replace(prevPatchedStr3, replacementStr);
+        modified = true;
+        console.log(`Successfully updated: YAxisWidget crosshair label above live price in ${fileName}`);
+      } else if (content.includes(prevPatchedStr2)) {
+        content = content.replace(prevPatchedStr2, replacementStr);
+        modified = true;
+        console.log(`Successfully updated: YAxisWidget updateMain/updateOverlay hover priority in ${fileName}`);
       } else if (content.includes(prevPatchedStr)) {
         content = content.replace(prevPatchedStr, replacementStr);
         modified = true;
         console.log(`Successfully updated: YAxisWidget updateMain/updateOverlay drawing order (from previous patch) in ${fileName}`);
+      }
+
+      const esmOverlayDrawImpPatched = `    OverlayView.prototype.drawImp = function (ctx) {
+        var _this = this;
+        var overlays = this.getCompleteOverlays();
+        overlays.forEach(function (overlay) {
+            if (overlay.visible && overlay.id !== _this.__skipOverlayId) {
+                _this._drawOverlay(ctx, overlay);
+            }
+        });
+        var progressOverlay = this.getProgressOverlay();
+        if (isValid(progressOverlay) && progressOverlay.visible && progressOverlay.id !== this.__skipOverlayId) {
+            this._drawOverlay(ctx, progressOverlay);
+        }
+    };`;
+      const esmOverlayDrawImpClean = `    OverlayView.prototype.drawImp = function (ctx) {
+        var _this = this;
+        var overlays = this.getCompleteOverlays();
+        overlays.forEach(function (overlay) {
+            if (overlay.visible) {
+                _this._drawOverlay(ctx, overlay);
+            }
+        });
+        var progressOverlay = this.getProgressOverlay();
+        if (isValid(progressOverlay) && progressOverlay.visible) {
+            this._drawOverlay(ctx, progressOverlay);
+        }
+    };`;
+      if (content.includes(esmOverlayDrawImpPatched)) {
+        content = content.replace(esmOverlayDrawImpPatched, esmOverlayDrawImpClean);
+        modified = true;
+        console.log(`Successfully restored: OverlayView drawImp in ${fileName}`);
       }
 
       // 4.1b. Patch CandleLastPriceLabelView.prototype.drawImp for compact rounded pill badge design
@@ -1153,7 +1288,10 @@ kcFiles.forEach(kcPath => {
       // 4.8. Patch _calcOptimalBarSpace to ensure candles maintain shapes, centered wicks, and >=1px gaps when zoomed out
       const defaultCalcOptimalPattern = /StoreImp\.prototype\._calcOptimalBarSpace\s*=\s*function\s*\(\)\s*\{[\s\S]*?this\._gapBarSpace\s*=\s*Math\.max\(1,\s*gapBarSpace\);\s*\};/;
       const patchedCalcOptimal = `/* __optimal_bar_space_candle_shape_patched__ */ StoreImp.prototype._calcOptimalBarSpace = function () {
-        var raw = Math.floor(this._barSpace * 0.8);
+        // Use an odd, pixel-aligned body around 72% of the bar interval.
+        // The remaining width stays as a visible gap, matching TradingView's
+        // candle spacing more closely across zoom levels.
+        var raw = Math.floor(this._barSpace * 0.72);
         var bodyWidth = (raw % 2 === 0) ? raw - 1 : raw;
         if (bodyWidth >= this._barSpace) {
             bodyWidth -= 2;
@@ -3183,6 +3321,51 @@ kcFiles.forEach(kcPath => {
         content = content.replace(clickPattern, clickReplacement);
         modified = true;
         console.log(`Successfully patched mouseClickEvent crosshair pre-set in ${fileName}`);
+      }
+    }
+
+    // 6k. Allow sequential distant clicks within 500ms without dropping clicks in _mouseUpHandler
+    if (!content.includes('__mouseup_fast_click_patched__')) {
+      const upPattern = `        ++this._clickCount;
+        if (this._clickTimeoutId !== null && this._clickCount > 1) {
+            // check that both clicks are near enough
+            var manhattanDistance = this._mouseTouchMoveWithDownInfo(this._getCoordinate(mouseUpEvent), this._clickCoordinate).manhattanDistance;
+            if (manhattanDistance < ManhattanDistance.DoubleClick && !this._cancelClick) {
+                this._processEvent(compatEvent, this._handler.mouseDoubleClickEvent);
+            }
+            this._resetClickTimeout();
+        }
+        else {
+            if (!this._cancelClick) {
+                this._processEvent(compatEvent, this._handler.mouseClickEvent);
+            }
+        }`;
+      const upReplacement = `        /* __mouseup_fast_click_patched__ */
+        ++this._clickCount;
+        var currentClickCoord = this._getCoordinate(mouseUpEvent);
+        var isNearPrevClick = this._clickCoordinate !== null &&
+            this._mouseTouchMoveWithDownInfo(currentClickCoord, this._clickCoordinate).manhattanDistance < ManhattanDistance.DoubleClick;
+        if (this._clickTimeoutId !== null && this._clickCount > 1 && isNearPrevClick) {
+            if (!this._cancelClick) {
+                this._processEvent(compatEvent, this._handler.mouseDoubleClickEvent);
+            }
+            this._resetClickTimeout();
+        }
+        else {
+            if (this._clickCount > 1) {
+                this._resetClickTimeout();
+                this._clickCount = 1;
+                this._clickTimeoutId = setTimeout(this._resetClickTimeout.bind(this), Delay.ResetClick);
+                this._clickCoordinate = currentClickCoord;
+            }
+            if (!this._cancelClick) {
+                this._processEvent(compatEvent, this._handler.mouseClickEvent);
+            }
+        }`;
+      if (content.includes(upPattern)) {
+        content = content.replace(upPattern, upReplacement);
+        modified = true;
+        console.log(`Successfully patched _mouseUpHandler fast multi-click support in ${fileName}`);
       }
     }
 

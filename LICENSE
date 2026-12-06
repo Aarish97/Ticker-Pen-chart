@@ -26,8 +26,5 @@ SOFTWARE.
 
 This project incorporates and builds upon ideas, techniques, and code from the following open-source projects:
 
-- **KLineChart**: https://github.com/klinecharts/KLineChart
-  Licensed under Apache License 2.0 (Copyright (c) KLineChart Contributors)
-
 - **lightweight-charts-line-tools**: https://github.com/difurious/lightweight-charts-line-tools
   Licensed under MIT License (Copyright (c) difurious)

@@ -22,6 +22,7 @@ import {
 import { LockbtnIcon, UnlockbtnIcon, DeletebtnIcon } from './SidebarIcons';
 import ColorStylePicker from './ColorStylePicker';
 import CustomDropdown from './CustomDropdown';
+import { ToolbarAlertButton } from './ToolbarAlertButton';
 import {
   resolveTablePlaceholders,
   evaluateTableData,
@@ -1266,7 +1267,7 @@ export const TableToolbarAndModal: React.FC = () => {
             fontFamily: "'Rubik', 'Rubik', sans-serif",
             boxSizing: 'border-box',
             gap: '6px',
-            height: '38px'
+            height: '44px'
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -1286,10 +1287,10 @@ export const TableToolbarAndModal: React.FC = () => {
             onMouseEnter={(e) => e.currentTarget.style.color = '#d1d4dc'}
             onMouseLeave={(e) => e.currentTarget.style.color = '#787b86'}
           >
-            <GripVertical size={16} />
+            <GripVertical size={20} />
           </div>
 
-          <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+          <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
           {/* Feature 1: Add Column Button */}
           <button
@@ -1300,8 +1301,8 @@ export const TableToolbarAndModal: React.FC = () => {
               border: '1px solid transparent',
               color: '#d1d4dc',
               cursor: 'pointer',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               padding: 0,
               borderRadius: '4px',
               display: 'flex',
@@ -1319,7 +1320,7 @@ export const TableToolbarAndModal: React.FC = () => {
               e.currentTarget.style.color = '#d1d4dc';
             }}
           >
-            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" style={{ display: 'block' }}>
+            <svg width="21" height="21" viewBox="0 0 20 20" fill="none" style={{ display: 'block' }}>
               <rect x="2.5" y="3" width="9" height="14" rx="1.5" stroke="currentColor" strokeWidth="1.3" />
               <line x1="7" y1="3" x2="7" y2="17" stroke="currentColor" strokeWidth="1.1" />
               <line x1="16" y1="7" x2="16" y2="13" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
@@ -1337,8 +1338,8 @@ export const TableToolbarAndModal: React.FC = () => {
               border: '1px solid transparent',
               color: activeTable.cols <= 1 ? '#434651' : '#d1d4dc',
               cursor: activeTable.cols <= 1 ? 'not-allowed' : 'pointer',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               padding: 0,
               borderRadius: '4px',
               display: 'flex',
@@ -1358,7 +1359,7 @@ export const TableToolbarAndModal: React.FC = () => {
               e.currentTarget.style.color = activeTable.cols <= 1 ? '#434651' : '#d1d4dc';
             }}
           >
-            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" style={{ display: 'block' }}>
+            <svg width="21" height="21" viewBox="0 0 20 20" fill="none" style={{ display: 'block' }}>
               <rect x="2.5" y="3" width="9" height="14" rx="1.5" stroke="currentColor" strokeWidth="1.3" />
               <line x1="7" y1="3" x2="7" y2="17" stroke="currentColor" strokeWidth="1.1" />
               <line x1="13.5" y1="10" x2="18.5" y2="10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
@@ -1374,8 +1375,8 @@ export const TableToolbarAndModal: React.FC = () => {
               border: '1px solid transparent',
               color: '#d1d4dc',
               cursor: 'pointer',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               padding: 0,
               borderRadius: '4px',
               display: 'flex',
@@ -1393,7 +1394,7 @@ export const TableToolbarAndModal: React.FC = () => {
               e.currentTarget.style.color = '#d1d4dc';
             }}
           >
-            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" style={{ display: 'block' }}>
+            <svg width="21" height="21" viewBox="0 0 20 20" fill="none" style={{ display: 'block' }}>
               <rect x="3" y="2.5" width="14" height="9" rx="1.5" stroke="currentColor" strokeWidth="1.3" />
               <line x1="3" y1="7" x2="17" y2="7" stroke="currentColor" strokeWidth="1.1" />
               <line x1="10" y1="13" x2="10" y2="19" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
@@ -1411,8 +1412,8 @@ export const TableToolbarAndModal: React.FC = () => {
               border: '1px solid transparent',
               color: activeTable.rows <= 1 ? '#434651' : '#d1d4dc',
               cursor: activeTable.rows <= 1 ? 'not-allowed' : 'pointer',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               padding: 0,
               borderRadius: '4px',
               display: 'flex',
@@ -1432,14 +1433,14 @@ export const TableToolbarAndModal: React.FC = () => {
               e.currentTarget.style.color = activeTable.rows <= 1 ? '#434651' : '#d1d4dc';
             }}
           >
-            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" style={{ display: 'block' }}>
+            <svg width="21" height="21" viewBox="0 0 20 20" fill="none" style={{ display: 'block' }}>
               <rect x="3" y="2.5" width="14" height="9" rx="1.5" stroke="currentColor" strokeWidth="1.3" />
               <line x1="3" y1="7" x2="17" y2="7" stroke="currentColor" strokeWidth="1.1" />
               <line x1="7" y1="16" x2="13" y2="16" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
             </svg>
           </button>
 
-          <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+          <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
           {/* Feature 2: Quick Templates Flyout Button */}
           <div style={{ position: 'relative' }}>
@@ -1455,8 +1456,8 @@ export const TableToolbarAndModal: React.FC = () => {
                 border: isTemplateMenuOpen ? '1px solid #2962ff' : '1px solid transparent',
                 color: isTemplateMenuOpen ? '#2979ff' : '#d1d4dc',
                 cursor: 'pointer',
-                height: '26px',
-                padding: '0 6px',
+                height: '32px',
+                padding: '0 7px',
                 borderRadius: '4px',
                 display: 'flex',
                 alignItems: 'center',
@@ -1480,7 +1481,7 @@ export const TableToolbarAndModal: React.FC = () => {
                 }
               }}
             >
-              <Sparkles size={14} />
+              <Sparkles size={18} />
             </button>
 
             {isTemplateMenuOpen && (
@@ -1559,8 +1560,8 @@ export const TableToolbarAndModal: React.FC = () => {
                 border: isExportMenuOpen ? '1px solid #2962ff' : '1px solid transparent',
                 color: isExportMenuOpen ? '#2979ff' : '#d1d4dc',
                 cursor: 'pointer',
-                height: '26px',
-                padding: '0 6px',
+                height: '32px',
+                padding: '0 7px',
                 borderRadius: '4px',
                 display: 'flex',
                 alignItems: 'center',
@@ -1581,7 +1582,7 @@ export const TableToolbarAndModal: React.FC = () => {
                 }
               }}
             >
-              <FileSpreadsheet size={15} />
+              <FileSpreadsheet size={19} />
             </button>
 
             {isExportMenuOpen && (
@@ -1788,7 +1789,7 @@ export const TableToolbarAndModal: React.FC = () => {
             )}
           </div>
 
-          <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+          <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
           {/* Border Color */}
           <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
@@ -1820,28 +1821,28 @@ export const TableToolbarAndModal: React.FC = () => {
                 border: 'none',
                 borderRadius: '4px',
                 color: isBorderWidthDropdownOpen ? '#2979ff' : '#d1d4dc',
-                padding: '0 6px',
+                padding: '0 7px',
                 cursor: 'pointer',
                 outline: 'none',
                 display: 'flex',
                 alignItems: 'center',
                 gap: '4px',
-                height: '26px',
+                height: '32px',
                 boxSizing: 'border-box'
               }}
             >
-              <span style={{ fontSize: '12px', fontWeight: '500', minWidth: '14px', textAlign: 'center' }}>
+              <span style={{ fontSize: '13px', fontWeight: '500', minWidth: '16px', textAlign: 'center' }}>
                 {activeTable.borderWidth || 1}px
               </span>
-              <ChevronDown size={12} color="#787b86" />
+              <ChevronDown size={14} color="#787b86" />
             </button>
 
             {isBorderWidthDropdownOpen && (
               <div
                 style={{
                   position: 'absolute',
-                  top: isNearBottom ? 'auto' : '32px',
-                  bottom: isNearBottom ? '34px' : 'auto',
+                  top: isNearBottom ? 'auto' : '38px',
+                  bottom: isNearBottom ? '40px' : 'auto',
                   left: isNearRight ? 'auto' : '0',
                   right: isNearRight ? '0' : 'auto',
                   backgroundColor: '#1e222d',
@@ -1912,7 +1913,7 @@ export const TableToolbarAndModal: React.FC = () => {
             />
           </div>
 
-          <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+          <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
           {/* Settings Button (Opens modal) */}
           <button
@@ -1926,8 +1927,8 @@ export const TableToolbarAndModal: React.FC = () => {
               border: '1px solid transparent',
               color: '#868993',
               cursor: 'pointer',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               padding: 0,
               borderRadius: '4px',
               display: 'flex',
@@ -1945,13 +1946,21 @@ export const TableToolbarAndModal: React.FC = () => {
               e.currentTarget.style.backgroundColor = 'transparent';
             }}
           >
-            <svg width="16" height="16" viewBox="0 0 33.136 28.412" style={{ pointerEvents: 'none' }}>
+            <svg width="20" height="20" viewBox="0 0 33.136 28.412" style={{ pointerEvents: 'none' }}>
               <g id="Setting">
                 <path fillRule="evenodd" clipRule="evenodd" fill="currentColor" stroke="currentColor" strokeWidth="0.5" strokeMiterlimit="10" d="M22.77,14.206c0,3.426-2.777,6.203-6.203,6.203s-6.203-2.777-6.203-6.203s2.777-6.203,6.203-6.203S22.77,10.78,22.77,14.206z M21.22,14.206c0,2.569-2.083,4.652-4.652,4.652s-4.652-2.083-4.652-4.652s2.083-4.652,4.652-4.652S21.22,11.637,21.22,14.206z" />
                 <path fillRule="evenodd" clipRule="evenodd" fill="currentColor" stroke="currentColor" strokeWidth="0.5" strokeMiterlimit="10" d="M8.039,0.25h17.057l7.753,13.956l-7.753,13.956H8.039L0.286,14.206L8.039,0.25z M2.054,14.206L8.97,1.801h15.227l6.9,12.405 l-6.9,12.405H8.97l-6.9-12.405H2.054z" />
               </g>
             </svg>
           </button>
+
+          {/* Add Alert Button */}
+          <ToolbarAlertButton
+            overlayId={activeTable.overlayId}
+            overlayName="table"
+            points={[]}
+            isLight={false}
+          />
 
           {/* Lock / Unlock Button */}
           <button
@@ -1967,14 +1976,14 @@ export const TableToolbarAndModal: React.FC = () => {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               boxSizing: 'border-box'
             }}
             onMouseEnter={e => { if (!activeTable.locked) { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; } }}
             onMouseLeave={e => { if (!activeTable.locked) { e.currentTarget.style.color = '#868993'; e.currentTarget.style.backgroundColor = 'transparent'; } }}
           >
-            {activeTable.locked ? <LockbtnIcon width={16} height={16} /> : <UnlockbtnIcon width={16} height={16} />}
+            {activeTable.locked ? <LockbtnIcon width={20} height={20} /> : <UnlockbtnIcon width={20} height={20} />}
           </button>
 
           {/* Hide / Visibility (Eye) Button */}
@@ -1991,14 +2000,14 @@ export const TableToolbarAndModal: React.FC = () => {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               boxSizing: 'border-box'
             }}
             onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
             onMouseLeave={e => { e.currentTarget.style.color = '#868993'; e.currentTarget.style.backgroundColor = 'transparent'; }}
           >
-            <Eye size={15} />
+            <Eye size={19} />
           </button>
 
           {/* Duplicate Button */}
@@ -2015,14 +2024,14 @@ export const TableToolbarAndModal: React.FC = () => {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               boxSizing: 'border-box'
             }}
             onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
             onMouseLeave={e => { e.currentTarget.style.color = '#868993'; e.currentTarget.style.backgroundColor = 'transparent'; }}
           >
-            <Copy size={15} />
+            <Copy size={19} />
           </button>
 
           {/* Visual Order / Layers Dropdown Button */}
@@ -2046,22 +2055,22 @@ export const TableToolbarAndModal: React.FC = () => {
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                height: '26px',
-                width: '26px',
+                height: '32px',
+                width: '32px',
                 boxSizing: 'border-box'
               }}
               onMouseEnter={e => { if (!isLayersDropdownOpen) { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; } }}
               onMouseLeave={e => { if (!isLayersDropdownOpen) { e.currentTarget.style.color = '#868993'; e.currentTarget.style.backgroundColor = 'transparent'; } }}
             >
-              <Layers size={15} />
+              <Layers size={19} />
             </button>
 
             {isLayersDropdownOpen && (
               <div
                 style={{
                   position: 'absolute',
-                  top: isNearBottom ? 'auto' : '32px',
-                  bottom: isNearBottom ? '34px' : 'auto',
+                  top: isNearBottom ? 'auto' : '38px',
+                  bottom: isNearBottom ? '40px' : 'auto',
                   left: isNearRight ? 'auto' : '0',
                   right: isNearRight ? '0' : 'auto',
                   backgroundColor: '#1e222d',
@@ -2115,7 +2124,7 @@ export const TableToolbarAndModal: React.FC = () => {
             )}
           </div>
 
-          <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+          <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
           {/* Delete Button */}
           <button
@@ -2126,8 +2135,8 @@ export const TableToolbarAndModal: React.FC = () => {
               border: 'none',
               color: '#868993',
               cursor: 'pointer',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               padding: 0,
               borderRadius: '4px',
               display: 'flex',
@@ -2145,7 +2154,7 @@ export const TableToolbarAndModal: React.FC = () => {
               e.currentTarget.style.backgroundColor = 'transparent';
             }}
           >
-            <DeletebtnIcon width={16} height={16} />
+            <DeletebtnIcon width={20} height={20} />
           </button>
         </div>
       )}

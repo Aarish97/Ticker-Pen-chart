@@ -11,6 +11,7 @@ import { HighlighterPaneView } from './highlighter-pane-view';
 export interface HighlighterOptions extends DrawingOptions {
   highlighterWidth?: number;
   opacity?: number;
+  smoothing?: number;
 }
 
 /**
@@ -35,7 +36,7 @@ export class Highlighter extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<HighlighterOptions> = {}
   ) {
-    const { highlighterWidth, opacity, ...baseOptions } = options;
+    const { highlighterWidth, opacity, smoothing, ...baseOptions } = options;
     const highlighterColor = style.lineColor || style.color || '#2962FF';
     super(id, anchors, { ...style, lineColor: highlighterColor, color: highlighterColor }, baseOptions);
 
@@ -43,6 +44,7 @@ export class Highlighter extends Drawing {
       ...this._options,
       highlighterWidth: highlighterWidth ?? 20,
       opacity: opacity ?? (style as any).opacity ?? 0.4,
+      smoothing: smoothing ?? 0.5,
     };
   }
 

@@ -2,7 +2,7 @@ import type { IPrimitivePaneView, IPrimitivePaneRenderer } from 'lightweight-cha
 import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'fancy-canvas';
 
 import type { DoubleCurve } from './double-curve';
-import { applyStyle, drawControlPoints } from '../../rendering/canvas-utils';
+import { applyStyle, drawControlPoints, drawCrispPillLabel, resolveLabelBadgeStyle } from '../../rendering/canvas-utils';
 
 export class DoubleCurvePaneView implements IPrimitivePaneView {
   private _renderer: DoubleCurvePaneRenderer;
@@ -118,6 +118,14 @@ class DoubleCurvePaneRenderer implements IPrimitivePaneRenderer {
     }
 
     ctx.stroke();
+
+    const customLabel = options.showLabel !== false ? (options.labelText || '').trim() : '';
+    if (customLabel) {
+      const midX = (start.x + end.x) / 2;
+      const midY = (start.y + end.y) / 2;
+      const badgeStyle = resolveLabelBadgeStyle(options, this._drawing.style.lineColor || '#2962FF', 'rgba(19, 23, 34, 0.86)', true);
+      drawCrispPillLabel(ctx, customLabel, { x: midX, y: midY - 14 }, { ...badgeStyle, align: 'center' }, pixelRatio);
+    }
 
     // Draw control points if selected
     const state = this._drawing.state;

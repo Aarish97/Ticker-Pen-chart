@@ -11,6 +11,10 @@ import { NotePaneView } from './note-pane-view';
 export interface NoteOptions extends DrawingOptions {
   text?: string;
   fontSize?: number;
+  textColor?: string;
+  fontWeight?: 'normal' | 'bold';
+  fontStyle?: 'normal' | 'italic';
+  underline?: boolean;
   backgroundColor?: string;
   iconColor?: string;
   width?: number;
@@ -40,15 +44,31 @@ export class Note extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<NoteOptions> = {}
   ) {
-    const { text, fontSize, backgroundColor, iconColor, width, showIcon, ...baseOptions } = options;
+    const {
+      text,
+      fontSize,
+      textColor,
+      fontWeight,
+      fontStyle,
+      underline,
+      backgroundColor,
+      iconColor,
+      width,
+      showIcon,
+      ...baseOptions
+    } = options;
     super(id, anchors, style, baseOptions);
 
     this._noteOptions = {
       ...this._options,
       text: text ?? 'Note',
       fontSize: fontSize ?? 11,
+      textColor: textColor ?? iconColor ?? '#000000',
+      fontWeight: fontWeight ?? 'normal',
+      fontStyle: fontStyle ?? 'normal',
+      underline: underline ?? false,
       backgroundColor: backgroundColor ?? '#FFEB3B',
-      iconColor: iconColor ?? '#000000',
+      iconColor: iconColor ?? textColor ?? '#000000',
       width: width ?? 120,
       showIcon: showIcon ?? true,
     };
@@ -99,14 +119,22 @@ export class Note extends Drawing {
     const p = this.anchorToPixel(this._anchors[0], viewport);
     if (!p) return false;
 
-    const width = this._noteOptions.width ?? 120;
-    const height = 60; // Approximate height
+    const fontSize = this._noteOptions.fontSize ?? 11;
+    const text = this._noteOptions.text ?? '';
+    const iconPad = this._noteOptions.showIcon ? 24 : 0;
+    const longestSegment = text
+      .split('\n')
+      .reduce((max, line) => Math.max(max, line.length), 0);
+    const estimatedSingleLineWidth = longestSegment * fontSize * 0.62 + 16 + iconPad;
+    const width = Math.max(this._noteOptions.width ?? 120, Math.min(340, estimatedSingleLineWidth));
+    const estimatedLines = Math.max(1, text.split('\n').length + Math.floor((text.length * fontSize * 0.55) / Math.max(40, width - iconPad - 16)));
+    const height = Math.max(40, estimatedLines * fontSize * 1.3 + 16);
 
     return (
-      point.x >= p.x &&
-      point.x <= p.x + width &&
-      point.y >= p.y &&
-      point.y <= p.y + height
+      point.x >= p.x - 4 &&
+      point.x <= p.x + width + 4 &&
+      point.y >= p.y - 4 &&
+      point.y <= p.y + height + 4
     );
   }
 

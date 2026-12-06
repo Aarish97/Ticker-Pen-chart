@@ -10,6 +10,12 @@ import { ExtendedLinePaneView } from './extended-line-pane-view';
  */
 export interface ExtendedLineOptions extends DrawingOptions {
   showAngle?: boolean;
+  showPriceChange?: boolean;
+  showPercentChange?: boolean;
+  showBars?: boolean;
+  showMiddlePoint?: boolean;
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -31,13 +37,29 @@ export class ExtendedLine extends BaseLine {
     style: Partial<DrawingStyle> = {},
     options: Partial<ExtendedLineOptions> = {}
   ) {
-    const { showAngle, ...baseOptions } = options;
+    const {
+      showAngle,
+      showPriceChange,
+      showPercentChange,
+      showBars,
+      showMiddlePoint,
+      showLabel,
+      labelText,
+      ...baseOptions
+    } = options;
+    delete (baseOptions as Record<string, unknown>).showDistance;
     // Force both extensions to true
     super(id, anchors, style, { ...baseOptions, extendLeft: true, extendRight: true });
 
     this._extendedLineOptions = {
       ...this._options,
       showAngle: showAngle ?? false,
+      showPriceChange: showPriceChange ?? false,
+      showPercentChange: showPercentChange ?? false,
+      showBars: showBars ?? false,
+      showMiddlePoint: showMiddlePoint ?? false,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

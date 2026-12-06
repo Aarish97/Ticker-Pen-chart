@@ -2,7 +2,7 @@ import type { IPrimitivePaneView, IPrimitivePaneRenderer } from 'lightweight-cha
 import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'fancy-canvas';
 
 import type { Arrow } from './arrow';
-import { applyStyle, drawLine, drawControlPoints, drawFilledArrowHead } from '../../rendering/canvas-utils';
+import { applyStyle, drawLine, drawControlPoints, drawTwoPointLineDecorations } from '../../rendering/canvas-utils';
 
 export class ArrowPaneView implements IPrimitivePaneView {
   private _renderer: ArrowPaneRenderer;
@@ -53,15 +53,21 @@ class ArrowPaneRenderer implements IPrimitivePaneRenderer {
     // Draw the line
     drawLine(ctx, start, end, pixelRatio);
 
-    // Draw arrowhead at end
-    ctx.fillStyle = this._drawing.style.lineColor;
-    const arrowSize = this._drawing.arrowOptions.arrowSize ?? 12;
-    drawFilledArrowHead(ctx, start, end, arrowSize, pixelRatio);
-
-    // Draw arrowhead at start if both ends enabled
-    if (this._drawing.arrowOptions.showBothEnds) {
-      drawFilledArrowHead(ctx, end, start, arrowSize, pixelRatio);
-    }
+    const arrowOpts = this._drawing.arrowOptions;
+    drawTwoPointLineDecorations(
+      ctx,
+      start,
+      end,
+      this._drawing,
+      {
+        ...arrowOpts,
+        showDistance: false,
+        rightArrow: true,
+        leftArrow: Boolean(arrowOpts.showBothEnds),
+        arrowSize: arrowOpts.arrowSize ?? 12,
+      },
+      pixelRatio
+    );
 
     // Draw control points if selected
     const state = this._drawing.state;

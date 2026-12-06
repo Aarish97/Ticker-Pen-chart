@@ -2,7 +2,16 @@ import type { IPrimitivePaneView, IPrimitivePaneRenderer } from 'lightweight-cha
 import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'fancy-canvas';
 
 import type { RotatedRectangle } from './rotated-rectangle';
-import { applyStyle, drawControlPoints, drawLine } from '../../rendering/canvas-utils';
+import {
+  applyStyle,
+  drawControlPoints,
+  drawCrispPillLabel,
+  drawDashedLine,
+  drawLine,
+  formatShapeDimensionsLabel,
+  resolveLabelBadgeStyle,
+  resolveShapeFillStyle,
+} from '../../rendering/canvas-utils';
 
 export class RotatedRectanglePaneView implements IPrimitivePaneView {
   private _renderer: RotatedRectanglePaneRenderer;
@@ -63,9 +72,16 @@ class RotatedRectanglePaneRenderer implements IPrimitivePaneRenderer {
 
     applyStyle(ctx, this._drawing.style, pixelRatio);
 
+    const opts = this._drawing.rotatedRectangleOptions;
+
     // Draw fill if enabled
-    if (this._drawing.rotatedRectangleOptions.filled && this._drawing.style.fillColor) {
-      ctx.fillStyle = this._drawing.style.fillColor;
+    if (opts.filled !== false && this._drawing.style.fillColor !== 'transparent') {
+      ctx.fillStyle = resolveShapeFillStyle(
+        this._drawing.style.fillColor,
+        this._drawing.style.lineColor,
+        opts.fillOpacity,
+        0.2
+      );
       ctx.beginPath();
       ctx.moveTo(corners[0].x * pixelRatio, corners[0].y * pixelRatio);
       for (let i = 1; i < corners.length; i++) {
@@ -83,6 +99,64 @@ class RotatedRectanglePaneRenderer implements IPrimitivePaneRenderer {
     }
     ctx.closePath();
     ctx.stroke();
+
+    if (opts.showMiddleLine) {
+      const midA = { x: (corners[0].x + corners[3].x) / 2, y: (corners[0].y + corners[3].y) / 2 };
+      const midB = { x: (corners[1].x + corners[2].x) / 2, y: (corners[1].y + corners[2].y) / 2 };
+      drawDashedLine(ctx, midA, midB, [4, 4], pixelRatio);
+    }
+
+    const customLabel = opts.showLabel !== false ? (opts.labelText || '').trim() : '';
+    const metricLabel = (opts.showDimensions || opts.showPercentChange || opts.showBars) && this._drawing.anchors.length >= 3
+      ? (() => {
+          const prices = this._drawing.anchors.map((a) => a.price);
+          const minP = Math.min(...prices);
+          const span = Math.max(...prices) - minP;
+          return formatShapeDimensionsLabel(
+            span,
+            {
+              showDimensions: opts.showDimensions,
+              dimensionSymbol: opts.dimensionSymbol,
+              showPercentChange: opts.showPercentChange,
+              basePrice: minP,
+              showBars: opts.showBars,
+              anchors: this._drawing.anchors,
+            },
+            'Δ'
+          );
+        })()
+      : '';
+    const combinedLabel = [customLabel, metricLabel].filter(Boolean).join(' · ');
+    if (combinedLabel) {
+      const xs = corners.map((c) => c.x);
+      const ys = corners.map((c) => c.y);
+      const minX = Math.min(...xs);
+      const maxX = Math.max(...xs);
+      const minY = Math.min(...ys);
+      const maxY = Math.max(...ys);
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      const hAlign = opts.labelAlign ?? 'center';
+      const vAlign = opts.labelVAlign ?? 'middle';
+      const badgeStyle = resolveLabelBadgeStyle(
+        opts,
+        this._drawing.style.lineColor || '#2962FF',
+        'rgba(19, 23, 34, 0.86)',
+        Boolean(customLabel)
+      );
+      const pillH = (badgeStyle.fontSize ?? 11) + 6;
+      const padX = Math.min(Math.max(0, (maxX - minX) / 2), 14);
+      const padY = Math.min(Math.max(0, (maxY - minY) / 2), Math.max(12, Math.round(pillH / 2 + 6)));
+      const labelX = hAlign === 'left' ? minX + padX : hAlign === 'right' ? maxX - padX : cx;
+      const labelY = vAlign === 'top' ? minY + padY : vAlign === 'bottom' ? maxY - padY : cy;
+      drawCrispPillLabel(
+        ctx,
+        combinedLabel,
+        { x: labelX, y: labelY },
+        { ...badgeStyle, align: hAlign },
+        pixelRatio
+      );
+    }
 
     // Draw control points if selected
     const state = this._drawing.state;

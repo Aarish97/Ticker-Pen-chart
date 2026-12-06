@@ -223,12 +223,6 @@ export const TOOL_DEFINITIONS: DrawingToolMetadata[] = [
     "requiredAnchors": 2
   },
   {
-    "type": "gann-square-fixed",
-    "name": "Gann Square (Fixed)",
-    "category": "gann",
-    "requiredAnchors": 1
-  },
-  {
     "type": "long-position",
     "name": "Long Position",
     "category": "forecasting",
@@ -259,8 +253,8 @@ export const TOOL_DEFINITIONS: DrawingToolMetadata[] = [
     "requiredAnchors": 2
   },
   {
-    "type": "projection",
-    "name": "Projection",
+    "type": "sector",
+    "name": "Sector",
     "category": "forecasting",
     "requiredAnchors": 3
   },
@@ -391,12 +385,6 @@ export const TOOL_DEFINITIONS: DrawingToolMetadata[] = [
     "requiredAnchors": 1
   },
   {
-    "type": "callout",
-    "name": "Callout",
-    "category": "annotation",
-    "requiredAnchors": 2
-  },
-  {
     "type": "forecast",
     "name": "Forecast",
     "category": "forecasting",
@@ -406,6 +394,84 @@ export const TOOL_DEFINITIONS: DrawingToolMetadata[] = [
     "type": "bars-pattern",
     "name": "Bars Pattern",
     "category": "forecasting",
-    "requiredAnchors": 3
+    "requiredAnchors": 2
+  },
+  {
+    "type": "ghost-feed",
+    "name": "Ghost Feed",
+    "category": "forecasting",
+    "requiredAnchors": 2
+  },
+  {
+    "type": "anchored-vwap",
+    "name": "Anchored VWAP",
+    "category": "forecasting",
+    "requiredAnchors": 1
+  },
+  {
+    "type": "fixed-range-volume-profile",
+    "name": "Fixed Range Volume Profile",
+    "category": "forecasting",
+    "requiredAnchors": 2
+  },
+  {
+    "type": "anchored-volume-profile",
+    "name": "Anchored Volume Profile",
+    "category": "forecasting",
+    "requiredAnchors": 1
+  },
+  {
+    "type": "xabcd-pattern",
+    "name": "XABCD Pattern",
+    "category": "forecasting",
+    "requiredAnchors": 5
+  },
+  {
+    "type": "cypher-pattern",
+    "name": "Cypher Pattern",
+    "category": "forecasting",
+    "requiredAnchors": 5
+  },
+  {
+    "type": "abcd-pattern",
+    "name": "ABCD Pattern",
+    "category": "forecasting",
+    "requiredAnchors": 4
+  },
+  {
+    "type": "triangle-pattern",
+    "name": "Triangle Pattern",
+    "category": "forecasting",
+    "requiredAnchors": 4
+  },
+  {
+    "type": "three-drives-pattern",
+    "name": "Three Drives Pattern",
+    "category": "forecasting",
+    "requiredAnchors": 7
+  },
+  {
+    "type": "head-and-shoulders",
+    "name": "Head and Shoulders",
+    "category": "forecasting",
+    "requiredAnchors": 7
+  },
+  {
+    "type": "cyclic-lines",
+    "name": "Cyclic Lines",
+    "category": "measurement",
+    "requiredAnchors": 2
+  },
+  {
+    "type": "time-cycles",
+    "name": "Time Cycles",
+    "category": "measurement",
+    "requiredAnchors": 2
+  },
+  {
+    "type": "sine-line",
+    "name": "Sine Line",
+    "category": "measurement",
+    "requiredAnchors": 2
   }
 ];

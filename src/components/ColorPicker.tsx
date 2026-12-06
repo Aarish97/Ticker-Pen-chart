@@ -1,5 +1,8 @@
-import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useId } from 'react';
 import { createPortal } from 'react-dom';
+import { announcePanelOpen, subscribeCloseOtherPanels } from '../utils/panelCoordinator';
+import { isLightChrome, subscribeChromeTheme } from '../utils/themeManager';
+import { usePortalContainer } from '../utils/fullscreenPortal';
 
 interface ColorPickerProps {
   color: string; // rgba(r, g, b, a) or hex
@@ -64,39 +67,20 @@ export default function ColorPicker({ color, onChange }: ColorPickerProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   const hiddenInputRef = useRef<HTMLInputElement>(null);
+  const pickerPanelId = useId();
 
-  const [chromeTheme, setChromeTheme] = useState<'light' | 'dark'>(() => {
-    if (typeof document !== 'undefined') {
-      return (document.body.getAttribute('data-chrome-theme') === 'light' ||
-              document.documentElement.getAttribute('data-chrome-theme') === 'light') ? 'light' : 'dark';
-    }
-    return 'dark';
-  });
+  const [chromeTheme, setChromeTheme] = useState<'light' | 'dark'>(() => (isLightChrome() ? 'light' : 'dark'));
 
   useEffect(() => {
-    const handleThemeChange = (e: any) => {
-      setChromeTheme(e.detail?.effective === 'light' ? 'light' : 'dark');
-    };
-    window.addEventListener('chrome-theme-changed', handleThemeChange);
-
-    const checkTheme = () => {
-      const isLightMode = document.body.getAttribute('data-chrome-theme') === 'light' || 
-                          document.documentElement.getAttribute('data-chrome-theme') === 'light';
-      setChromeTheme(isLightMode ? 'light' : 'dark');
-    };
-
-    const observer = new MutationObserver(checkTheme);
-    if (typeof document !== 'undefined') {
-      observer.observe(document.body, { attributes: true, attributeFilter: ['data-chrome-theme', 'class'] });
-      observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-chrome-theme', 'class'] });
-    }
-    return () => {
-      window.removeEventListener('chrome-theme-changed', handleThemeChange);
-      observer.disconnect();
-    };
+    return subscribeChromeTheme((effective) => setChromeTheme(effective));
   }, []);
 
+  useEffect(() => {
+    return subscribeCloseOtherPanels(`color-picker-${pickerPanelId}`, 'subdropdown', () => setIsOpen(false));
+  }, [pickerPanelId]);
+
   const isLight = chromeTheme === 'light';
+  const portalContainer = usePortalContainer();
 
   const isNone = opacity === 0 || color === 'transparent';
   const rgba = isNone ? 'transparent' : `rgba(${r}, ${g}, ${b}, ${opacity})`;
@@ -133,6 +117,7 @@ export default function ColorPicker({ color, onChange }: ColorPickerProps) {
   const handleToggle = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!isOpen) {
+      announcePanelOpen(`color-picker-${pickerPanelId}`, 'subdropdown');
       const coords = getComputedCoords();
       if (coords) setPopoverCoords(coords);
       setIsOpen(true);
@@ -203,6 +188,7 @@ export default function ColorPicker({ color, onChange }: ColorPickerProps) {
       {/* Active Color Trigger Button */}
       <button
         ref={triggerRef}
+        data-color-picker-trigger="true"
         onClick={handleToggle}
         style={{
           width: '28px',
@@ -245,7 +231,7 @@ export default function ColorPicker({ color, onChange }: ColorPickerProps) {
       />
 
       {/* TradingView-Style Dropdown Picker via Portal with Viewport Positioning */}
-      {isOpen && popoverCoords && typeof document !== 'undefined' && createPortal(
+      {isOpen && popoverCoords && portalContainer && createPortal(
         <div
           ref={popupRef}
           style={{
@@ -430,7 +416,7 @@ export default function ColorPicker({ color, onChange }: ColorPickerProps) {
             </button>
           </div>
         </div>,
-        document.body
+        portalContainer
       )}
 
       {/* Styled range input slider thumb */}

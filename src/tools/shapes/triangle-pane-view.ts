@@ -3,7 +3,13 @@ import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'f
 
 import type { Triangle } from './triangle';
 import type { Point } from '../../core/types';
-import { applyStyle, drawControlPoints } from '../../rendering/canvas-utils';
+import {
+  applyStyle,
+  drawControlPoints,
+  drawCrispPillLabel,
+  resolveLabelBadgeStyle,
+  resolveShapeFillStyle,
+} from '../../rendering/canvas-utils';
 
 export class TrianglePaneView implements IPrimitivePaneView {
   private _renderer: TrianglePaneRenderer;
@@ -60,13 +66,34 @@ class TrianglePaneRenderer implements IPrimitivePaneRenderer {
     ctx.lineTo(points[2].x * pixelRatio, points[2].y * pixelRatio);
     ctx.closePath();
 
+    const opts = this._drawing.triangleOptions;
+
     // Fill if enabled
-    if (this._drawing.triangleOptions.filled && this._drawing.style.fillColor) {
-      ctx.fillStyle = this._drawing.style.fillColor;
+    if (opts.filled !== false && this._drawing.style.fillColor !== 'transparent') {
+      ctx.fillStyle = resolveShapeFillStyle(
+        this._drawing.style.fillColor,
+        this._drawing.style.lineColor,
+        opts.fillOpacity,
+        0.2
+      );
       ctx.fill();
     }
 
     ctx.stroke();
+
+    const customLabel = opts.showLabel !== false ? (opts.labelText || '').trim() : '';
+    if (customLabel) {
+      const cx = (points[0].x + points[1].x + points[2].x) / 3;
+      const cy = (points[0].y + points[1].y + points[2].y) / 3;
+      const badgeStyle = resolveLabelBadgeStyle(opts, this._drawing.style.lineColor || '#2962FF', 'rgba(19, 23, 34, 0.86)', true);
+      drawCrispPillLabel(
+        ctx,
+        customLabel,
+        { x: cx, y: cy },
+        { ...badgeStyle, align: 'center' },
+        pixelRatio
+      );
+    }
 
     // Draw control points if selected
     const state = this._drawing.state;

@@ -13,6 +13,7 @@ export interface DateRangeOptions extends DrawingOptions {
   showDays?: boolean;
   showDates?: boolean;
   filled?: boolean;
+  fillOpacity?: number;
 }
 
 /**
@@ -38,7 +39,7 @@ export class DateRange extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<DateRangeOptions> = {}
   ) {
-    const { showBars, showDays, showDates, filled, ...baseOptions } = options;
+    const { showBars, showDays, showDates, filled, fillOpacity, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._dateRangeOptions = {
@@ -47,6 +48,9 @@ export class DateRange extends Drawing {
       showDays: showDays ?? true,
       showDates: showDates ?? true,
       filled: filled ?? true,
+      fillOpacity: typeof fillOpacity === 'number' && Number.isFinite(fillOpacity)
+        ? Math.max(0, Math.min(1, fillOpacity))
+        : 0.18,
     };
   }
 

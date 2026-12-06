@@ -2,8 +2,7 @@ import type { IPrimitivePaneView, IPrimitivePaneRenderer } from 'lightweight-cha
 import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'fancy-canvas';
 
 import type { TrendAngle } from './trend-angle';
-import { midpoint } from '../../core/geometry';
-import { applyStyle, drawLine, drawControlPoints, drawLabel } from '../../rendering/canvas-utils';
+import { applyStyle, drawLine, drawControlPoints, drawCrispPillLabel, resolveLabelBadgeStyle, resolveLineLabelAnchor } from '../../rendering/canvas-utils';
 
 export class TrendAnglePaneView implements IPrimitivePaneView {
   private _renderer: TrendAnglePaneRenderer;
@@ -98,29 +97,35 @@ class TrendAnglePaneRenderer implements IPrimitivePaneRenderer {
       ctx.fill();
     }
 
-    // Draw angle label
-    if (options.showDegrees) {
-      // Chart prices increase upward, while canvas y increases downward.
-      // Invert the canvas y component so an upward trend reports a positive
-      // angle instead of a negative one.
-      const angleDeg = Math.atan2(start.y - end.y, end.x - start.x) * (180 / Math.PI);
-      
-      const mid = midpoint(start, end);
-      const isUpside = end.y < start.y;
-      const labelY = isUpside ? (mid.y + 15) : (mid.y - 15);
-
-      drawLabel(
+    // Draw angle / custom text label
+    const customLabel = options.showLabel !== false ? (options.labelText || '').trim() : '';
+    const angleText = options.showDegrees ? `${(Math.atan2(start.y - end.y, end.x - start.x) * (180 / Math.PI)).toFixed(1)}°` : '';
+    const combinedAngleText = [customLabel, angleText].filter(Boolean).join(' · ');
+    if (combinedAngleText) {
+      const align = options.labelAlign ?? 'center';
+      const badgeStyle = resolveLabelBadgeStyle(options, this._drawing.style.lineColor || '#2962FF', '#1e222d', true);
+      const { anchorX, anchorY, pillHeight } = resolveLineLabelAnchor(
         ctx,
-        `${angleDeg.toFixed(1)}°`,
-        { x: mid.x, y: labelY },
-        {
-          font: this._drawing.style.labelFont || "12px 'Rubik', sans-serif",
-          textColor: '#ffffff',
-          backgroundColor: '#1e222d',
-          padding: 4,
-          borderRadius: 3,
-          textAlign: 'center',
-        },
+        start,
+        end,
+        combinedAngleText,
+        badgeStyle,
+        align,
+        pixelRatio
+      );
+      const offsetDist = Math.max(16, Math.round(pillHeight / 2 + 8));
+      const vAlign = options.labelVAlign ?? 'top';
+      const labelY =
+        vAlign === 'bottom'
+          ? anchorY + offsetDist
+          : vAlign === 'middle'
+          ? anchorY
+          : anchorY - offsetDist;
+      drawCrispPillLabel(
+        ctx,
+        combinedAngleText,
+        { x: anchorX, y: labelY },
+        { ...badgeStyle, align },
         pixelRatio
       );
     }

@@ -63,6 +63,22 @@ export interface DrawingOptions {
   zIndex?: number;
   extendLeft?: boolean;
   extendRight?: boolean;
+  showLabel?: boolean;
+  labelText?: string;
+  labelAlign?: 'left' | 'center' | 'right';
+  labelVAlign?: 'top' | 'middle' | 'bottom';
+  labelShowBox?: boolean;
+  labelShowFill?: boolean;
+  labelShowBorder?: boolean;
+  labelBgColor?: string;
+  labelBorderColor?: string;
+  labelTextColor?: string;
+  labelFontSize?: number;
+  labelBold?: boolean;
+  labelItalic?: boolean;
+  dimensionSymbol?: string;
+  showPercentChange?: boolean;
+  showBars?: boolean;
 }
 
 /**

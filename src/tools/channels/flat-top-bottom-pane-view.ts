@@ -3,7 +3,7 @@ import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'f
 
 import type { FlatTopBottom } from './flat-top-bottom';
 import { extendLineToViewport } from '../../core/geometry';
-import { applyStyle, drawLine, drawControlPoints } from '../../rendering/canvas-utils';
+import { applyStyle, drawLine, drawControlPoints, drawChannelCustomLabel } from '../../rendering/canvas-utils';
 
 export class FlatTopBottomPaneView implements IPrimitivePaneView {
   private _renderer: FlatTopBottomPaneRenderer;
@@ -97,6 +97,26 @@ class FlatTopBottomPaneRenderer implements IPrimitivePaneRenderer {
         // Draw flat line
         drawLine(ctx, drawFlatStart, drawFlatEnd, pixelRatio);
       }
+    }
+
+    if (p2) {
+      const isDrawingEarly = (this._drawing as any)._isDrawingEarly === true;
+      const flatY = !isDrawingEarly ? (p3?.y ?? p4?.y) : undefined;
+      const flatLine: [{ x: number; y: number }, { x: number; y: number }] =
+        flatY !== undefined
+          ? [
+              { x: p4 ? (p3 ? p3.x : p1.x) : p1.x, y: flatY },
+              { x: p4 ? p4.x : p2.x, y: flatY },
+            ]
+          : [p1, p2];
+      drawChannelCustomLabel(
+        ctx,
+        [p1, p2],
+        flatLine,
+        options,
+        this._drawing.style.lineColor || '#2962FF',
+        pixelRatio
+      );
     }
 
     // Draw control points if selected

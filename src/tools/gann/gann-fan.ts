@@ -25,6 +25,7 @@ export const GANN_FAN_ANGLES = [
  */
 export interface GannFanOptions extends DrawingOptions {
   angles?: { ratio: number; label: string }[];
+  enabledAngles?: Record<string, boolean>;
   showLabels?: boolean;
   extendLines?: boolean;
 }
@@ -51,12 +52,17 @@ export class GannFan extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<GannFanOptions> = {}
   ) {
-    const { angles, showLabels, extendLines, ...baseOptions } = options;
+    const { angles, enabledAngles, showLabels, extendLines, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
+
+    const resolvedAngles = (angles ?? GANN_FAN_ANGLES).filter(
+      (a) => !enabledAngles || enabledAngles[a.label] !== false
+    );
 
     this._gannOptions = {
       ...this._options,
-      angles: angles ?? GANN_FAN_ANGLES,
+      angles: resolvedAngles,
+      enabledAngles,
       showLabels: showLabels ?? true,
       extendLines: extendLines ?? true,
     };

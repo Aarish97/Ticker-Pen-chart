@@ -2,7 +2,8 @@ import type { IPrimitivePaneView, IPrimitivePaneRenderer } from 'lightweight-cha
 import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'fancy-canvas';
 
 import type { PriceRange } from './price-range';
-import { applyStyle, drawLine, drawControlPoints, drawText, getDashPattern } from '../../rendering/canvas-utils';
+import { applyStyle, drawLine, drawControlPoints, drawCrispPillLabel, resolveLabelBadgeStyle, getDashPattern } from '../../rendering/canvas-utils';
+import { resolveColorWithOpacity } from '../patterns/harmonic-pattern-pane-view';
 
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
@@ -103,17 +104,25 @@ class PriceRangePaneRenderer implements IPrimitivePaneRenderer {
     const width = right - left;
     const height = bottom - top;
 
+    const opts = this._drawing.priceRangeOptions;
     const centerX = (left + right) / 2;
-    const lineColor = '#2962ff';
-    const fillColor = 'rgba(41, 98, 255, 0.2)';
+    const lineColor = this._drawing.style.lineColor && this._drawing.style.lineColor !== 'transparent'
+      ? this._drawing.style.lineColor
+      : '#2962ff';
+    const fillOpacity = typeof opts.fillOpacity === 'number' ? opts.fillOpacity : 0.2;
+    const fillBase = this._drawing.style.fillColor && this._drawing.style.fillColor !== 'transparent'
+      ? this._drawing.style.fillColor
+      : lineColor;
 
-    // 1. Draw filled blue rectangle background
-    ctx.fillStyle = fillColor;
-    ctx.fillRect(left * pixelRatio, top * pixelRatio, width * pixelRatio, height * pixelRatio);
+    // 1. Draw filled background
+    if (opts.filled !== false) {
+      ctx.fillStyle = resolveColorWithOpacity(fillBase, '#2962ff', fillOpacity);
+      ctx.fillRect(left * pixelRatio, top * pixelRatio, width * pixelRatio, height * pixelRatio);
+    }
 
     // 2. Draw Top and Bottom horizontal border lines + Center vertical line with dashed styling
     ctx.strokeStyle = lineColor;
-    ctx.lineWidth = 1 * pixelRatio;
+    ctx.lineWidth = Math.max(1, this._drawing.style.lineWidth || 1) * pixelRatio;
     ctx.setLineDash([4 * pixelRatio, 4 * pixelRatio]);
 
     // Top border line
@@ -161,38 +170,41 @@ class PriceRangePaneRenderer implements IPrimitivePaneRenderer {
     ctx.closePath();
     ctx.fill();
 
-    // 5. Dark header card matching TradingView format
+    // 5. Header card matching TradingView format + custom label style support
     const rangeInfo = this._drawing.getRangeInfo();
-    const cardText = formatPriceChangeText(rangeInfo.range, rangeInfo.percentage);
-
-    ctx.font = `600 ${12 * pixelRatio}px 'Rubik', sans-serif`;
-    const textMetrics = ctx.measureText(cardText);
-    const textWidth = textMetrics.width / pixelRatio;
-    const paddingX = 12;
-    const cardWidth = textWidth + paddingX * 2;
-    const cardHeight = 24;
-
-    const cardX = centerX - cardWidth / 2;
-    let cardY = top - cardHeight - 8;
-    if (cardY < 10) {
-      cardY = bottom + 8;
+    const showRange = opts.showRange !== false;
+    const showPct = opts.showPercentage !== false;
+    const customLbl = opts.showLabel !== false ? (opts.labelText || '').trim() : '';
+    let valueText = '';
+    if (showRange && showPct) {
+      valueText = formatPriceChangeText(rangeInfo.range, rangeInfo.percentage);
+    } else if (showRange) {
+      const fullStr = formatPriceChangeText(rangeInfo.range, rangeInfo.percentage);
+      valueText = fullStr.replace(/\s*\([^)]*\)\s*/, ' ').trim();
+    } else if (showPct) {
+      valueText = `(${Math.abs(rangeInfo.percentage).toFixed(2)}%)`;
     }
+    const cardText = [customLbl, valueText].filter(Boolean).join(' · ');
 
-    const cX = cardX * pixelRatio;
-    const cY = cardY * pixelRatio;
-    const cW = cardWidth * pixelRatio;
-    const cH = cardHeight * pixelRatio;
-
-    // Background Card
-    ctx.fillStyle = '#1e222d';
-    drawRoundedRect(ctx, cX, cY, cW, cH, 4 * pixelRatio);
-    ctx.fill();
-
-    // Card Text
-    ctx.fillStyle = '#ffffff';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(cardText, centerX * pixelRatio, (cardY + cardHeight / 2) * pixelRatio);
+    if (cardText) {
+      const fontSz = opts.labelFontSize ?? 12;
+      const cardGap = Math.max(20, Math.round((fontSz + 12) / 2 + 8));
+      const cardY = top - cardGap < 10 ? bottom + cardGap : top - cardGap;
+      const badgeStyle = resolveLabelBadgeStyle(opts, opts.labelBorderColor, '#1e222d', true);
+      drawCrispPillLabel(
+        ctx,
+        cardText,
+        { x: centerX, y: cardY },
+        {
+          ...badgeStyle,
+          fontSize: opts.labelFontSize ?? 12,
+          padX: 12,
+          padY: 6,
+          align: 'center',
+        },
+        pixelRatio
+      );
+    }
 
     // Control points when selected/editing
     const state = this._drawing.state;

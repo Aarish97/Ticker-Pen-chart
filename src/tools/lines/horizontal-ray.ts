@@ -11,6 +11,8 @@ import { HorizontalRayPaneView } from './horizontal-ray-pane-view';
 export interface HorizontalRayOptions extends DrawingOptions {
   showPrice?: boolean;
   direction?: 'right' | 'left';
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -36,13 +38,15 @@ export class HorizontalRay extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<HorizontalRayOptions> = {}
   ) {
-    const { showPrice, direction, ...baseOptions } = options;
+    const { showPrice, direction, showLabel, labelText, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._horizontalRayOptions = {
       ...this._options,
       showPrice: showPrice ?? true,
       direction: direction ?? 'right',
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

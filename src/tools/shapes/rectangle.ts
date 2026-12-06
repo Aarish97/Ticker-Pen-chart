@@ -10,7 +10,13 @@ import { RectanglePaneView } from './rectangle-pane-view';
  */
 export interface RectangleOptions extends DrawingOptions {
   filled?: boolean;
+  fillOpacity?: number;
   showDimensions?: boolean;
+  showMiddleLine?: boolean;
+  extendLeft?: boolean;
+  extendRight?: boolean;
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -35,13 +41,29 @@ export class Rectangle extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<RectangleOptions> = {}
   ) {
-    const { filled, showDimensions, ...baseOptions } = options;
+    const {
+      filled,
+      fillOpacity,
+      showDimensions,
+      showMiddleLine,
+      extendLeft,
+      extendRight,
+      showLabel,
+      labelText,
+      ...baseOptions
+    } = options;
     super(id, anchors, style, baseOptions);
 
     this._rectangleOptions = {
       ...this._options,
       filled: filled ?? true,
+      fillOpacity: fillOpacity ?? 0.2,
       showDimensions: showDimensions ?? false,
+      showMiddleLine: showMiddleLine ?? false,
+      extendLeft: extendLeft ?? false,
+      extendRight: extendRight ?? false,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

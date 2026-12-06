@@ -11,6 +11,13 @@ import { ArrowPaneView } from './arrow-pane-view';
 export interface ArrowOptions extends DrawingOptions {
   arrowSize?: number;
   showBothEnds?: boolean;
+  showAngle?: boolean;
+  showPriceChange?: boolean;
+  showPercentChange?: boolean;
+  showBars?: boolean;
+  showMiddlePoint?: boolean;
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -33,13 +40,32 @@ export class Arrow extends BaseLine {
     style: Partial<DrawingStyle> = {},
     options: Partial<ArrowOptions> = {}
   ) {
-    const { arrowSize, showBothEnds, ...baseOptions } = options;
+    const {
+      arrowSize,
+      showBothEnds,
+      showAngle,
+      showPriceChange,
+      showPercentChange,
+      showBars,
+      showMiddlePoint,
+      showLabel,
+      labelText,
+      ...baseOptions
+    } = options;
+    delete (baseOptions as Record<string, unknown>).showDistance;
     super(id, anchors, style, baseOptions);
 
     this._arrowOptions = {
       ...this._options,
       arrowSize: arrowSize ?? 12,
       showBothEnds: showBothEnds ?? false,
+      showAngle: showAngle ?? false,
+      showPriceChange: showPriceChange ?? false,
+      showPercentChange: showPercentChange ?? false,
+      showBars: showBars ?? false,
+      showMiddlePoint: showMiddlePoint ?? false,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

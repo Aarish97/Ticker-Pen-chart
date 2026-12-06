@@ -2,8 +2,7 @@ import React, { useEffect, useRef, useState, useImperativeHandle, forwardRef, us
 import TickerPenProWidget from './components/TickerPenProWidget';
 import SideToolPanel from './components/SideToolPanel';
 import ChartSettingsModal from './components/ChartSettingsModal';
-import MarketConnectionModal from './components/MarketConnectionModal';
-import { marketDatafeedManager } from './datafeed/MarketDatafeedManager';
+import LayoutPickerPopover from './components/LayoutPickerPopover';
 import type {
   TradingChartProps,
   TradingChartApi,
@@ -11,6 +10,21 @@ import type {
   ChartPosition
 } from './types/chart';
 import { applyChromeTheme, getSavedChromeThemeMode } from './utils/themeManager';
+import { announcePanelOpen, subscribeCloseOtherPanels } from './utils/panelCoordinator';
+import { EXPANDED_LAYOUT_SYMBOLS, getLayoutSpec } from './utils/layoutPresets';
+import {
+  getLayoutSyncState,
+  subscribeLayoutSync,
+  type LayoutSyncKey,
+  type LayoutSyncState,
+} from './utils/layoutSyncManager';
+import {
+  getSavedChartType,
+  getSavedHollowCandleType,
+  getHollowCandleStorageKey,
+  saveChartType,
+  dispatchChartTypeChanged,
+} from './utils/chartTypeStorage';
 
 export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((props, ref) => {
   const {
@@ -29,11 +43,6 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
     headerVisible = true,
     drawingBarVisible = true,
     settingsModalEnabled = true,
-    marketModalEnabled = true,
-    marketConnection,
-    onMarketConnectionChange,
-    webhookConfig,
-    onWebhook,
     onSymbolChange,
     onPeriodChange,
     onLayoutChange,
@@ -54,7 +63,6 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
   const [currentLayout, setCurrentLayout] = useState<string>(initialLayout);
   const [activeChartIdx, setActiveChartIdx] = useState<number>(0);
   const [drawingSidebarOpen, setDrawingSidebarOpen] = useState<boolean>(true);
-  const [showMarketModal, setShowMarketModal] = useState<boolean>(false);
   const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
 
   // Sync external layout prop changes
@@ -272,23 +280,29 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
     };
   }, [activePositions, activeExecutions]);
 
-  // Default symbols pool for multi-chart layouts ensuring each cell has a unique ticker
-  const DEFAULT_LAYOUT_SYMBOLS = [
-    'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT',
-    'ADAUSDT', 'XRPUSDT', 'DOGEUSDT', 'DOTUSDT',
-    'AVAXUSDT', 'LINKUSDT', 'SHIBUSDT', 'PEPEUSDT'
-  ];
+  const DEFAULT_LAYOUT_SYMBOLS = EXPANDED_LAYOUT_SYMBOLS;
+  const PANE_STYLES_STORAGE_KEY = '__chart_pane_styles_v1__';
 
-  // Initialize symbols list for multi-chart layout (ensures at least 12 symbols available)
+  // Layout sync toggles shared across all panes
+  const [layoutSyncState, setLayoutSyncState] = useState<LayoutSyncState>(() => getLayoutSyncState());
+  useEffect(() => {
+    return subscribeLayoutSync(setLayoutSyncState);
+  }, []);
+
+  // Initialize symbols list for multi-chart layout (ensures at least 16 symbols available)
   const [symbolsList, setSymbolsList] = useState<string[]>(() => {
+    const syncSymbol = getLayoutSyncState().symbol;
+    if (syncSymbol) {
+      return Array.from({ length: 16 }, () => symbol);
+    }
     const list = propSymbols && propSymbols.length > 0 ? [...propSymbols] : [symbol];
     for (const sym of DEFAULT_LAYOUT_SYMBOLS) {
-      if (list.length >= 12) break;
+      if (list.length >= 16) break;
       if (!list.includes(sym)) {
         list.push(sym);
       }
     }
-    while (list.length < 12) {
+    while (list.length < 16) {
       list.push(`TICKER${list.length + 1}`);
     }
     if (symbol && list[0] !== symbol) {
@@ -297,10 +311,15 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
     return list;
   });
 
-  // Keep first symbol in sync with prop symbol
+  // Keep first symbol (or all symbols when Symbol sync is enabled) in sync with prop symbol
   useEffect(() => {
     if (symbol) {
+      const syncSymbol = getLayoutSyncState().symbol;
       setSymbolsList(prev => {
+        if (syncSymbol) {
+          if (prev.length >= 16 && prev.every(s => s === symbol)) return prev;
+          return Array.from({ length: Math.max(prev.length, 16) }, () => symbol);
+        }
         if (prev[0] === symbol) return prev;
         const next = [...prev];
         next[0] = symbol;
@@ -313,10 +332,16 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
   useEffect(() => {
     if (propSymbols && propSymbols.length > 0) {
       setSymbolsList(prev => {
+        if (getLayoutSyncState().symbol) {
+          return prev;
+        }
         const next = [...propSymbols];
         for (const sym of DEFAULT_LAYOUT_SYMBOLS) {
-          if (next.length >= 12) break;
+          if (next.length >= 16) break;
           if (!next.includes(sym)) next.push(sym);
+        }
+        while (next.length < 16) {
+          next.push(`TICKER${next.length + 1}`);
         }
         return next;
       });
@@ -334,66 +359,65 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
     }
   });
 
+  // Per-pane styles override when "Sync across charts -> Settings" is disabled
+  const [paneStylesMap, setPaneStylesMap] = useState<Record<number, any>>(() => {
+    try {
+      const saved = localStorage.getItem(PANE_STYLES_STORAGE_KEY);
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
+
   // Listen for storage or custom events when styles change
   useEffect(() => {
     const handleStylesChange = (e: any) => {
-      if (e.detail) {
-        setChartStyles((prev: any) => ({ ...prev, ...e.detail }));
+      if (!e?.detail) return;
+      if (e.detail.paneScoped) {
+        const targetIdx = typeof e.detail.chartIdx === 'number' ? e.detail.chartIdx : 0;
+        const nextStyles = e.detail.styles || {};
+        setPaneStylesMap(prev => {
+          const next = { ...prev, [targetIdx]: { ...chartStyles, ...nextStyles } };
+          try {
+            localStorage.setItem(PANE_STYLES_STORAGE_KEY, JSON.stringify(next));
+          } catch {}
+          return next;
+        });
+        return;
       }
+      setChartStyles((prev: any) => ({ ...prev, ...e.detail }));
     };
     window.addEventListener('chart-styles-changed', handleStylesChange);
     return () => window.removeEventListener('chart-styles-changed', handleStylesChange);
-  }, []);
+  }, [chartStyles]);
 
-  // Listen for open settings event from topbar / shortcut
+  // Listen for open/toggle settings and drawing toolbar events from topbar / shortcuts
   useEffect(() => {
-    const handleOpenSettings = () => setShowSettingsModal(true);
+    const handleOpenSettings = () => {
+      announcePanelOpen('chart-settings', 'modal');
+      setShowSettingsModal(true);
+    };
+    const handleToggleSettings = () => {
+      setShowSettingsModal(prev => {
+        if (!prev) announcePanelOpen('chart-settings', 'modal');
+        return !prev;
+      });
+    };
+    const handleToggleDrawingToolbar = () => {
+      setDrawingSidebarOpen(prev => !prev);
+    };
     window.addEventListener('open-custom-settings', handleOpenSettings);
-    return () => window.removeEventListener('open-custom-settings', handleOpenSettings);
-  }, []);
-
-  // Sync incoming marketConnection prop
-  useEffect(() => {
-    if (marketConnection) {
-      if (marketConnection.mode) {
-        marketDatafeedManager.setMode(marketConnection.mode);
-      }
-      if (marketConnection.separate) {
-        Object.entries(marketConnection.separate).forEach(([m, cfg]) => {
-          marketDatafeedManager.setMarketConfig(m as any, cfg);
-        });
-      }
-      if (marketConnection.unified) {
-        marketDatafeedManager.setUnifiedConfig(marketConnection.unified);
-      }
-    }
-  }, [marketConnection]);
-
-  // Subscribe to market connection changes
-  useEffect(() => {
-    const unsub = marketDatafeedManager.onSettingsChange(settings => {
-      if (onMarketConnectionChange) {
-        onMarketConnectionChange(settings);
-      }
+    window.addEventListener('toggle-custom-settings', handleToggleSettings);
+    window.addEventListener('toggle-drawing-toolbar', handleToggleDrawingToolbar);
+    const unsubPanels = subscribeCloseOtherPanels('chart-settings', 'modal', () => {
+      setShowSettingsModal(false);
     });
-    return unsub;
-  }, [onMarketConnectionChange]);
-
-  // Subscribe to market webhook events
-  useEffect(() => {
-    const unsub = marketDatafeedManager.onWebhook(event => {
-      if (onWebhook) {
-        onWebhook(event);
-      }
-    });
-    return unsub;
-  }, [onWebhook]);
-
-  // Listen for global open-market-connection-modal events
-  useEffect(() => {
-    const handleOpen = () => setShowMarketModal(true);
-    window.addEventListener('open-market-connection-modal', handleOpen);
-    return () => window.removeEventListener('open-market-connection-modal', handleOpen);
+    return () => {
+      window.removeEventListener('open-custom-settings', handleOpenSettings);
+      window.removeEventListener('toggle-custom-settings', handleToggleSettings);
+      window.removeEventListener('toggle-drawing-toolbar', handleToggleDrawingToolbar);
+      unsubPanels();
+    };
   }, []);
 
   // Sync theme
@@ -420,79 +444,132 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
   }, [currentLayout, drawingSidebarOpen]);
 
   // Helper to determine max charts supported by layout
-  const getLayoutMaxCharts = (layKey: string): number => {
-    switch (layKey) {
-      case '1': return 1;
-      case '2v':
-      case '2h': return 2;
-      case '3v':
-      case '3h':
-      case '3g':
-      case '3g2':
-      case '3g3':
-      case '3g4': return 3;
-      case '4': return 4;
-      case '5': return 5;
-      case '6': return 6;
-      case '7': return 7;
-      case '8': return 8;
-      case '9': return 9;
-      case '10': return 10;
-      case '12': return 12;
-      default: return 1;
+  const getLayoutMaxCharts = (layKey: string): number => getLayoutSpec(layKey).count;
+
+  const getEffectivePaneStyles = useCallback((idx: number) => {
+    if (layoutSyncState.settings) {
+      return chartStyles;
     }
-  };
+    return paneStylesMap[idx] ? { ...chartStyles, ...paneStylesMap[idx] } : chartStyles;
+  }, [layoutSyncState.settings, chartStyles, paneStylesMap]);
+
+  const currentLayoutRef = useRef(currentLayout);
+  currentLayoutRef.current = currentLayout;
+  const activeChartIdxRef = useRef(activeChartIdx);
+  activeChartIdxRef.current = activeChartIdx;
 
   // Layout switcher handler
   const handleLayoutChange = useCallback((newLayout: string | ((prev: string) => string)) => {
-    setCurrentLayout(prevLayout => {
-      const val = typeof newLayout === 'function' ? newLayout(prevLayout) : newLayout;
-      const maxCharts = getLayoutMaxCharts(val);
+    const val = typeof newLayout === 'function' ? newLayout(currentLayoutRef.current) : newLayout;
+    const maxCharts = getLayoutMaxCharts(val);
+    const syncState = getLayoutSyncState();
+    const prevIdx = activeChartIdxRef.current;
 
-      setActiveChartIdx(prevIdx => {
-        if (prevIdx >= maxCharts) {
-          return 0;
-        }
-        return prevIdx;
-      });
+    setCurrentLayout(val);
 
-      if (val === '1') {
-        setActiveChartIdx(prevIdx => {
-          if (prevIdx > 0) {
-            setSymbolsList(prevSymbols => {
-              const next = [...prevSymbols];
-              const sel = next[prevIdx];
-              if (sel) next[0] = sel;
-              return next;
-            });
-            try {
-              const activePeriodStr = localStorage.getItem(`chart_selected_period_${prevIdx}`);
-              if (activePeriodStr) {
-                localStorage.setItem('chart_selected_period_0', activePeriodStr);
-              }
-            } catch (e) {}
+    if (val === '1') {
+      if (prevIdx > 0) {
+        setSymbolsList(prevSymbols => {
+          const next = [...prevSymbols];
+          const sel = next[prevIdx];
+          if (sel) next[0] = sel;
+          return next;
+        });
+        try {
+          const activePeriodStr = localStorage.getItem(`chart_selected_period_${prevIdx}`);
+          if (activePeriodStr) {
+            localStorage.setItem('chart_selected_period_0', activePeriodStr);
           }
-          return 0;
+          const activeHollow = getSavedHollowCandleType(prevIdx);
+          localStorage.setItem(getHollowCandleStorageKey(0), activeHollow);
+          localStorage.setItem('hollow_candle_type', activeHollow);
+          const activeChartType = getSavedChartType(prevIdx);
+          saveChartType(0, activeChartType);
+          setTimeout(() => dispatchChartTypeChanged(0, activeChartType), 0);
+        } catch (e) {}
+      }
+      setActiveChartIdx(0);
+    } else {
+      const nextIdx = prevIdx >= maxCharts ? 0 : prevIdx;
+      setActiveChartIdx(nextIdx);
+      if (syncState.symbol) {
+        setSymbolsList(prevSymbols => {
+          const anchorSym = prevSymbols[nextIdx] || prevSymbols[0] || symbol;
+          if (prevSymbols.length >= 16 && prevSymbols.every(s => s === anchorSym)) {
+            return prevSymbols;
+          }
+          return Array.from({ length: Math.max(prevSymbols.length, 16) }, () => anchorSym);
         });
       }
-      if (onLayoutChange) {
-        onLayoutChange(val);
+      if (syncState.timeInterval || syncState.indicators || syncState.scrollTime || syncState.dateRange) {
+        setTimeout(() => {
+          if (syncState.timeInterval) {
+            window.dispatchEvent(new CustomEvent('layout-sync-request-initial', {
+              detail: { key: 'timeInterval', sourceIdx: 0 },
+            }));
+          }
+          if (syncState.indicators) {
+            window.dispatchEvent(new CustomEvent('layout-sync-request-initial', {
+              detail: { key: 'indicators', sourceIdx: 0 },
+            }));
+          }
+        }, 120);
       }
-      return val;
-    });
-  }, [onLayoutChange]);
+    }
+    if (onLayoutChange) {
+      onLayoutChange(val);
+    }
+  }, [onLayoutChange, symbol]);
 
-  // Symbol change per chart index
+  // Symbol change per chart index (broadcasts to all panes when Sync -> Symbol is enabled)
   const handleSymbolChange = useCallback((idx: number, newSymbol: string) => {
+    const syncSymbol = getLayoutSyncState().symbol;
     setSymbolsList(prev => {
+      if (syncSymbol) {
+        const len = Math.max(prev.length, EXPANDED_LAYOUT_SYMBOLS.length, 16);
+        return Array.from({ length: len }, () => newSymbol);
+      }
       const next = [...prev];
       next[idx] = newSymbol;
       return next;
     });
-    if (idx === 0 && onSymbolChange) {
+    if ((idx === 0 || syncSymbol) && onSymbolChange) {
       onSymbolChange(newSymbol);
     }
   }, [onSymbolChange]);
+
+  // Trigger immediate initial alignment when user toggles any Sync Across Charts option ON
+  const handleToggleSyncFlag = useCallback((key: LayoutSyncKey, enabled: boolean) => {
+    if (!enabled) return;
+
+    if (key === 'symbol') {
+      setSymbolsList(prev => {
+        const targetSym = prev[activeChartIdx] || prev[0] || symbol;
+        if (!targetSym) return prev;
+        const len = Math.max(prev.length, EXPANDED_LAYOUT_SYMBOLS.length, 16);
+        return Array.from({ length: len }, () => targetSym);
+      });
+      return;
+    }
+
+    if (key === 'settings') {
+      const sourceStyles = paneStylesMap[activeChartIdx];
+      if (sourceStyles) {
+        const merged = { ...chartStyles, ...sourceStyles };
+        setChartStyles(merged);
+        try {
+          localStorage.setItem('__custom_settings_styles__', JSON.stringify(merged));
+        } catch {}
+      }
+      return;
+    }
+
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('layout-sync-request-initial', {
+        detail: { key, sourceIdx: activeChartIdx },
+      }));
+    }, 0);
+  }, [activeChartIdx, symbol, paneStylesMap, chartStyles]);
 
   // Sync orders to chart overlays
   useEffect(() => {
@@ -546,7 +623,7 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
     }
   }, [orders]);
 
-  // Layout container CSS calculations
+  // Layout container CSS calculations driven uniformly by layoutPresets specs
   const getLayoutContainerStyle = (lay: string, hasSidebar: boolean): React.CSSProperties => {
     const sidebarWidth = hasSidebar ? 52 : 0;
     const baseStyle: React.CSSProperties = {
@@ -561,22 +638,16 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
       padding: '0px',
     };
 
-    if (lay === '1') return { ...baseStyle, display: 'flex' };
-    if (lay === '2v') return { ...baseStyle, display: 'flex', flexDirection: 'row' };
-    if (lay === '2h') return { ...baseStyle, display: 'flex', flexDirection: 'column' };
-    if (lay === '3v') return { ...baseStyle, display: 'flex', flexDirection: 'row' };
-    if (lay === '3h') return { ...baseStyle, display: 'flex', flexDirection: 'column' };
-    if (lay === '3g' || lay === '3g4') return { ...baseStyle, display: 'flex', flexDirection: 'row' };
-    if (lay === '3g2' || lay === '3g3') return { ...baseStyle, display: 'flex', flexDirection: 'column' };
-    if (lay === '4') return { ...baseStyle, display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gridTemplateRows: 'repeat(2, 1fr)' };
-    if (lay === '5') return { ...baseStyle, display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gridTemplateRows: 'repeat(2, 1fr)' };
-    if (lay === '6') return { ...baseStyle, display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gridTemplateRows: 'repeat(2, 1fr)' };
-    if (lay === '7') return { ...baseStyle, display: 'grid', gridTemplateColumns: 'repeat(12, 1fr)', gridTemplateRows: 'repeat(2, 1fr)' };
-    if (lay === '8') return { ...baseStyle, display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gridTemplateRows: 'repeat(2, 1fr)' };
-    if (lay === '9') return { ...baseStyle, display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gridTemplateRows: 'repeat(3, 1fr)' };
-    if (lay === '10') return { ...baseStyle, display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gridTemplateRows: 'repeat(2, 1fr)' };
-    if (lay === '12') return { ...baseStyle, display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gridTemplateRows: 'repeat(3, 1fr)' };
-    return { ...baseStyle, display: 'flex' };
+    const spec = getLayoutSpec(lay);
+    if (spec.count === 1) {
+      return { ...baseStyle, display: 'flex' };
+    }
+    return {
+      ...baseStyle,
+      display: 'grid',
+      gridTemplateColumns: `repeat(${spec.gridCols}, minmax(0, 1fr))`,
+      gridTemplateRows: `repeat(${spec.gridRows}, minmax(0, 1fr))`,
+    };
   };
 
   const handleSelectChart = (idx: number, e: React.MouseEvent) => {
@@ -624,11 +695,13 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
       key={`${i}-${symbolsList[i] || ''}`}
       idx={i}
       symbol={symbolsList[i] || DEFAULT_LAYOUT_SYMBOLS[i % DEFAULT_LAYOUT_SYMBOLS.length]}
+      chartType={chartType}
       onSymbolChange={(newSym) => handleSymbolChange(i, newSym)}
-      styles={chartStyles}
+      styles={getEffectivePaneStyles(i)}
       layout={currentLayout}
       onLayoutChange={handleLayoutChange}
       drawingBarVisible={isMain ? drawingBarVisible : false}
+      customBarsEnabled
       headerVisible={isMain ? headerVisible : false}
       isActive={activeChartIdx === i}
       positions={i === 0 ? activePositions : []}
@@ -641,138 +714,20 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
   );
 
   const renderCharts = () => {
-    const lay = currentLayout;
-    if (lay === '1') {
+    const spec = getLayoutSpec(currentLayout);
+    if (spec.count === 1) {
       return wrapChart(0, renderWidget(0, true));
     }
-    if (lay === '2v' || lay === '2h') {
-      return (
-        <>
-          {wrapChart(0, renderWidget(0, true))}
-          {wrapChart(1, renderWidget(1, false))}
-        </>
-      );
-    }
-    if (lay === '3v' || lay === '3h') {
-      return (
-        <>
-          {wrapChart(0, renderWidget(0, true))}
-          {wrapChart(1, renderWidget(1, false))}
-          {wrapChart(2, renderWidget(2, false))}
-        </>
-      );
-    }
-    if (lay === '3g') {
-      return (
-        <>
-          {wrapChart(0, renderWidget(0, true))}
-          <div style={{ flex: 1, height: '100%', display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0, minHeight: 0 }}>
-            {wrapChart(1, renderWidget(1, false))}
-            {wrapChart(2, renderWidget(2, false))}
-          </div>
-        </>
-      );
-    }
-    if (lay === '3g2') {
-      return (
-        <>
-          {wrapChart(0, renderWidget(0, true))}
-          <div style={{ flex: 1, width: '100%', display: 'flex', flexDirection: 'row', gap: '1px', minWidth: 0, minHeight: 0 }}>
-            {wrapChart(1, renderWidget(1, false))}
-            {wrapChart(2, renderWidget(2, false))}
-          </div>
-        </>
-      );
-    }
-    if (lay === '3g3') {
-      return (
-        <>
-          <div style={{ flex: 1, width: '100%', display: 'flex', flexDirection: 'row', gap: '1px', minWidth: 0, minHeight: 0 }}>
-            {wrapChart(1, renderWidget(1, false))}
-            {wrapChart(2, renderWidget(2, false))}
-          </div>
-          {wrapChart(0, renderWidget(0, true))}
-        </>
-      );
-    }
-    if (lay === '3g4') {
-      return (
-        <>
-          <div style={{ flex: 1, height: '100%', display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0, minHeight: 0 }}>
-            {wrapChart(1, renderWidget(1, false))}
-            {wrapChart(2, renderWidget(2, false))}
-          </div>
-          {wrapChart(0, renderWidget(0, true))}
-        </>
-      );
-    }
-    if (lay === '4') {
-      return (
-        <>
-          {Array.from({ length: 4 }, (_, i) => wrapChart(i, renderWidget(i, i === 0), false))}
-        </>
-      );
-    }
-    if (lay === '5') {
-      return (
-        <>
-          {wrapChart(0, renderWidget(0, true), false, { gridColumn: 'span 3' })}
-          {wrapChart(1, renderWidget(1, false), false, { gridColumn: 'span 3' })}
-          {wrapChart(2, renderWidget(2, false), false, { gridColumn: 'span 2' })}
-          {wrapChart(3, renderWidget(3, false), false, { gridColumn: 'span 2' })}
-          {wrapChart(4, renderWidget(4, false), false, { gridColumn: 'span 2' })}
-        </>
-      );
-    }
-    if (lay === '6') {
-      return (
-        <>
-          {Array.from({ length: 6 }, (_, i) => wrapChart(i, renderWidget(i, i === 0), false))}
-        </>
-      );
-    }
-    if (lay === '7') {
-      return (
-        <>
-          {wrapChart(0, renderWidget(0, true), false, { gridColumn: 'span 4' })}
-          {wrapChart(1, renderWidget(1, false), false, { gridColumn: 'span 4' })}
-          {wrapChart(2, renderWidget(2, false), false, { gridColumn: 'span 4' })}
-          {wrapChart(3, renderWidget(3, false), false, { gridColumn: 'span 3' })}
-          {wrapChart(4, renderWidget(4, false), false, { gridColumn: 'span 3' })}
-          {wrapChart(5, renderWidget(5, false), false, { gridColumn: 'span 3' })}
-          {wrapChart(6, renderWidget(6, false), false, { gridColumn: 'span 3' })}
-        </>
-      );
-    }
-    if (lay === '8') {
-      return (
-        <>
-          {Array.from({ length: 8 }, (_, i) => wrapChart(i, renderWidget(i, i === 0), false))}
-        </>
-      );
-    }
-    if (lay === '9') {
-      return (
-        <>
-          {Array.from({ length: 9 }, (_, i) => wrapChart(i, renderWidget(i, i === 0), false))}
-        </>
-      );
-    }
-    if (lay === '10') {
-      return (
-        <>
-          {Array.from({ length: 10 }, (_, i) => wrapChart(i, renderWidget(i, i === 0), false))}
-        </>
-      );
-    }
-    if (lay === '12') {
-      return (
-        <>
-          {Array.from({ length: 12 }, (_, i) => wrapChart(i, renderWidget(i, i === 0), false))}
-        </>
-      );
-    }
-    return wrapChart(0, renderWidget(0, true));
+    return (
+      <>
+        {spec.cells.map((cell, i) =>
+          wrapChart(i, renderWidget(i, i === 0), false, {
+            gridColumn: `${cell.colStart} / span ${cell.colSpan}`,
+            gridRow: `${cell.rowStart} / span ${cell.rowSpan}`,
+          })
+        )}
+      </>
+    );
   };
 
   // Expose Imperative API
@@ -858,30 +813,6 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
     getCoreChart: () => {
       return (window as any).__active_chart_instance__;
     },
-    marketConnection: marketDatafeedManager,
-    connectMarketFeed: (options: any) => {
-      return marketDatafeedManager.connectFeed(options);
-    },
-    disconnectMarketFeed: (market?: any) => {
-      marketDatafeedManager.disconnectFeed(market);
-    },
-    pushWebhook: (payload: unknown, options?: any) => {
-      const mergedOptions = {
-        autoPlotSignal: webhookConfig?.autoPlotSignals !== false,
-        format: webhookConfig?.format,
-        ...options
-      };
-      return marketDatafeedManager.pushWebhook(payload, mergedOptions);
-    },
-    pushTick: (tick: any) => {
-      marketDatafeedManager.pushTick(tick);
-    },
-    pushCandles: (candles: any[], sym: string, market?: any) => {
-      marketDatafeedManager.pushCandles(candles, sym, market);
-    },
-    openMarketConnectionModal: () => {
-      setShowMarketModal(true);
-    },
     openSettingsModal: () => {
       setShowSettingsModal(true);
     },
@@ -891,7 +822,7 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
     setLayout: (lay: string) => {
       handleLayoutChange(lay);
     }
-  }), [handleSymbolChange, handleLayoutChange, activeChartIdx, onPeriodChange, theme, webhookConfig]);
+  }), [handleSymbolChange, handleLayoutChange, activeChartIdx, onPeriodChange, theme]);
 
   const hasSidebar = Boolean(drawingBarVisible && drawingSidebarOpen);
 
@@ -953,23 +884,37 @@ export const TradingChart = forwardRef<TradingChartApi, TradingChartProps>((prop
         {renderCharts()}
       </div>
 
+      {/* Multi-chart Layout & Sync Popover */}
+      <LayoutPickerPopover
+        currentLayout={currentLayout}
+        onSelectLayout={handleLayoutChange}
+        onToggleSyncFlag={handleToggleSyncFlag}
+      />
+
       {/* Chart Settings Dialog Modal */}
       {settingsModalEnabled !== false && (
         <ChartSettingsModal
           isOpen={showSettingsModal}
           onClose={() => setShowSettingsModal(false)}
-          onApply={(updated) => setChartStyles((prev: any) => ({ ...prev, ...updated }))}
+          activeChartIdx={activeChartIdx}
+          initialStyles={getEffectivePaneStyles(activeChartIdx)}
+          syncSettings={layoutSyncState.settings}
+          onApply={(updated) => {
+            if (layoutSyncState.settings) {
+              setChartStyles((prev: any) => ({ ...prev, ...updated }));
+            } else {
+              setPaneStylesMap(prev => {
+                const next = { ...prev, [activeChartIdx]: { ...chartStyles, ...updated } };
+                try {
+                  localStorage.setItem(PANE_STYLES_STORAGE_KEY, JSON.stringify(next));
+                } catch {}
+                return next;
+              });
+            }
+          }}
         />
       )}
 
-      {/* Market Connection & Webhook Modal */}
-      {marketModalEnabled !== false && (
-        <MarketConnectionModal
-          isOpen={showMarketModal}
-          onClose={() => setShowMarketModal(false)}
-          isLight={theme === 'light'}
-        />
-      )}
     </div>
   );
 });

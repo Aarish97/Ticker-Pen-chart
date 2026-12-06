@@ -20,6 +20,7 @@ export interface GannSquareOptions extends DrawingOptions {
   showSpiral?: boolean;
   showLabels?: boolean;
   filled?: boolean;
+  fillOpacity?: number;
 }
 
 /**
@@ -46,7 +47,7 @@ export class GannSquare extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<GannSquareOptions> = {}
   ) {
-    const { divisions, showDiagonals, showCardinalCross, showSpiral, showLabels, filled, ...baseOptions } = options;
+    const { divisions, showDiagonals, showCardinalCross, showSpiral, showLabels, filled, fillOpacity, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._gannOptions = {
@@ -57,6 +58,9 @@ export class GannSquare extends Drawing {
       showSpiral: showSpiral ?? false,
       showLabels: showLabels ?? true,
       filled: filled ?? false,
+      fillOpacity: typeof fillOpacity === 'number' && Number.isFinite(fillOpacity)
+        ? Math.max(0, Math.min(1, fillOpacity))
+        : 0.2,
     };
   }
 

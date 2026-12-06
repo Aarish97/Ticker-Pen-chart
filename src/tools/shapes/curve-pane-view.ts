@@ -2,7 +2,7 @@ import type { IPrimitivePaneView, IPrimitivePaneRenderer } from 'lightweight-cha
 import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'fancy-canvas';
 
 import type { Curve } from './curve';
-import { applyStyle, drawControlPoints } from '../../rendering/canvas-utils';
+import { applyStyle, drawControlPoints, drawCrispPillLabel, resolveLabelBadgeStyle } from '../../rendering/canvas-utils';
 
 export class CurvePaneView implements IPrimitivePaneView {
   private _renderer: CurvePaneRenderer;
@@ -102,6 +102,14 @@ class CurvePaneRenderer implements IPrimitivePaneRenderer {
       ctx.stroke();
       ctx.fillStyle = '#ffffff';
       ctx.fill();
+    }
+
+    const customLabel = options.showLabel !== false ? (options.labelText || '').trim() : '';
+    if (customLabel) {
+      const midX = (start.x + 2 * control.x + end.x) / 4;
+      const midY = (start.y + 2 * control.y + end.y) / 4;
+      const badgeStyle = resolveLabelBadgeStyle(options, this._drawing.style.lineColor || '#2962FF', 'rgba(19, 23, 34, 0.86)', true);
+      drawCrispPillLabel(ctx, customLabel, { x: midX, y: midY - 14 }, { ...badgeStyle, align: 'center' }, pixelRatio);
     }
 
     // Draw control points if selected

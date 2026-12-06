@@ -2,8 +2,8 @@ import type { IPrimitivePaneView, IPrimitivePaneRenderer } from 'lightweight-cha
 import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'fancy-canvas';
 
 import type { Ray } from './ray';
-import { extendLineToViewport, getLineAngleDegrees, midpoint } from '../../core/geometry';
-import { applyStyle, drawLine, drawControlPoints, drawLabel } from '../../rendering/canvas-utils';
+import { extendLineToViewport } from '../../core/geometry';
+import { applyStyle, drawLine, drawControlPoints, drawTwoPointLineDecorations } from '../../rendering/canvas-utils';
 
 export class RayPaneView implements IPrimitivePaneView {
   private _renderer: RayPaneRenderer;
@@ -63,24 +63,7 @@ class RayPaneRenderer implements IPrimitivePaneRenderer {
 
     drawLine(ctx, start, extended.end, pixelRatio);
 
-    // Draw angle label if enabled
-    if (this._drawing.rayOptions.showAngle) {
-      const angle = getLineAngleDegrees(start, end);
-      const labelPos = midpoint(start, end);
-      drawLabel(
-        ctx,
-        `${angle.toFixed(1)}°`,
-        { x: labelPos.x, y: labelPos.y - 15 },
-        {
-          font: this._drawing.style.labelFont || "12px 'Rubik', sans-serif",
-          textColor: '#ffffff',
-          backgroundColor: '#1e222d',
-          padding: 4,
-          borderRadius: 3,
-        },
-        pixelRatio
-      );
-    }
+    drawTwoPointLineDecorations(ctx, start, end, this._drawing, { ...this._drawing.rayOptions, showDistance: false }, pixelRatio);
 
     // Draw control points if selected
     const state = this._drawing.state;

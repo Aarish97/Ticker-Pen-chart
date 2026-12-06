@@ -6,7 +6,7 @@ import { registerIndicator } from 'tickerpen';
 
 function getEMA(data: number[], period: number): number[] {
   const ema: number[] = new Array(data.length).fill(NaN);
-  if (data.length < period) return ema;
+  if (!Number.isFinite(period) || period <= 0 || data.length < period) return ema;
 
   // Initial SMA as the first EMA value
   let sum = 0;
@@ -41,7 +41,7 @@ function getEMA(data: number[], period: number): number[] {
 
 function getSMA(data: number[], period: number): number[] {
   const sma: number[] = new Array(data.length).fill(NaN);
-  if (data.length < period) return sma;
+  if (!Number.isFinite(period) || period <= 0 || data.length < period) return sma;
 
   let sum = 0;
   let count = 0;
@@ -151,6 +151,8 @@ export function registerTALibIndicators() {
   registerIndicator({
     name: 'ATR',
     shortName: 'ATR',
+    series: 'price',
+    precision: 2,
     calcParams: [14],
     figures: [{ key: 'atr', title: 'ATR: ', type: 'line' }],
     calc: (dataList: any[], indicator: any) => {
@@ -173,7 +175,7 @@ export function registerTALibIndicators() {
 
       // Wilder's MA of TR
       const atrValues: number[] = new Array(dataList.length).fill(NaN);
-      if (dataList.length < period) return atrValues.map(v => ({ atr: v }));
+      if (dataList.length < period) return dataList.map(() => ({}));
 
       let sumTR = 0;
       for (let i = 0; i < period; i++) {
@@ -225,7 +227,7 @@ export function registerTALibIndicators() {
       const [period] = indicator.calcParams;
       const closes = dataList.map(k => k.close);
       const ema1 = getEMA(closes, period);
-      const ema2 = getEMA(ema1.map(v => isNaN(v) ? 0 : v), period);
+      const ema2 = getEMA(ema1, period);
 
       const demaList = dataList.map((_, i) => {
         if (i < period * 2 - 2 || isNaN(ema1[i]) || isNaN(ema2[i])) return NaN;
@@ -247,8 +249,8 @@ export function registerTALibIndicators() {
       const [period] = indicator.calcParams;
       const closes = dataList.map(k => k.close);
       const ema1 = getEMA(closes, period);
-      const ema2 = getEMA(ema1.map(v => isNaN(v) ? 0 : v), period);
-      const ema3 = getEMA(ema2.map(v => isNaN(v) ? 0 : v), period);
+      const ema2 = getEMA(ema1, period);
+      const ema3 = getEMA(ema2, period);
 
       const temaList = dataList.map((_, i) => {
         if (i < period * 3 - 3 || isNaN(ema1[i]) || isNaN(ema2[i]) || isNaN(ema3[i])) return NaN;
@@ -269,7 +271,7 @@ export function registerTALibIndicators() {
     calc: (dataList: any[], indicator: any) => {
       const [erPeriod, fastPeriod, slowPeriod] = indicator.calcParams;
       const kamaList = new Array(dataList.length).fill(NaN);
-      if (dataList.length < erPeriod) return kamaList.map(v => ({ kama: v }));
+      if (dataList.length < erPeriod) return dataList.map(() => ({}));
 
       const fastSC = 2 / (fastPeriod + 1);
       const slowSC = 2 / (slowPeriod + 1);
@@ -299,12 +301,13 @@ export function registerTALibIndicators() {
   registerIndicator({
     name: 'MFI',
     shortName: 'MFI',
+    precision: 2,
     calcParams: [14],
     figures: [{ key: 'mfi', title: 'MFI: ', type: 'line' }],
     calc: (dataList: any[], indicator: any) => {
       const [period] = indicator.calcParams;
       const mfiList = new Array(dataList.length).fill(NaN);
-      if (dataList.length < period) return mfiList.map(v => ({ mfi: v }));
+      if (dataList.length < period) return dataList.map(() => ({}));
 
       const typicalPrices = dataList.map(k => (k.high + k.low + k.close) / 3);
       const rawMoneyFlows = dataList.map((k, i) => typicalPrices[i] * k.volume);
@@ -349,28 +352,34 @@ export function registerTALibIndicators() {
 
       let sumVolumeTypicalPrice = 0;
       let sumVolume = 0;
-      let prevDay = -1;
+      let prevDay = '';
 
       for (let i = 0; i < dataList.length; i++) {
         const tickerPen = dataList[i];
-        const date = new Date(tickerPen.timestamp);
-        const currentDay = date.getDate();
+        const ts = Number(tickerPen.timestamp ?? tickerPen.time ?? 0);
+        const date = new Date(ts < 1e12 ? ts * 1000 : ts);
+        const currentDay = Number.isFinite(date.getTime())
+          ? `${date.getUTCFullYear()}-${date.getUTCMonth()}-${date.getUTCDate()}`
+          : '';
 
-        // Reset VWAP daily
-        if (currentDay !== prevDay) {
+        // Reset VWAP at each UTC session day boundary
+        if (currentDay && currentDay !== prevDay) {
           sumVolumeTypicalPrice = 0;
           sumVolume = 0;
           prevDay = currentDay;
         }
 
-        const typicalPrice = (tickerPen.high + tickerPen.low + tickerPen.close) / 3;
-        sumVolumeTypicalPrice += typicalPrice * tickerPen.volume;
-        sumVolume += tickerPen.volume;
+        const typicalPrice = (Number(tickerPen.high) + Number(tickerPen.low) + Number(tickerPen.close)) / 3;
+        const volume = Number(tickerPen.volume ?? 0);
+        if (Number.isFinite(typicalPrice) && Number.isFinite(volume) && volume > 0) {
+          sumVolumeTypicalPrice += typicalPrice * volume;
+          sumVolume += volume;
+        }
 
         if (sumVolume > 0) {
           vwapList[i] = sumVolumeTypicalPrice / sumVolume;
         } else {
-          vwapList[i] = tickerPen.close;
+          vwapList[i] = Number.isFinite(typicalPrice) ? typicalPrice : tickerPen.close;
         }
       }
 
@@ -382,6 +391,7 @@ export function registerTALibIndicators() {
   registerIndicator({
     name: 'STOCH',
     shortName: 'STOCH',
+    precision: 2,
     calcParams: [14, 3, 3], // %K period, %K slowing, %D period
     figures: [
       { key: 'stochK', title: '%K: ', type: 'line' },
@@ -419,6 +429,7 @@ export function registerTALibIndicators() {
   registerIndicator({
     name: 'STOCHRSI',
     shortName: 'StochRSI',
+    precision: 2,
     calcParams: [14, 14, 3, 3], // RSI period, Stochastic period, %K slowing, %D period
     figures: [
       { key: 'stochRsiK', title: '%K: ', type: 'line' },
@@ -459,6 +470,7 @@ export function registerTALibIndicators() {
   registerIndicator({
     name: 'AROON',
     shortName: 'AROON',
+    precision: 2,
     calcParams: [25],
     figures: [
       { key: 'aroonUp', title: 'Up: ', type: 'line' },
@@ -504,6 +516,7 @@ export function registerTALibIndicators() {
   registerIndicator({
     name: 'AROONOSC',
     shortName: 'AroonOsc',
+    precision: 2,
     calcParams: [25],
     figures: [{ key: 'aroonOsc', title: 'AroonOsc: ', type: 'line' }],
     calc: (dataList: any[], indicator: any) => {
@@ -546,12 +559,13 @@ export function registerTALibIndicators() {
   registerIndicator({
     name: 'CMO',
     shortName: 'CMO',
+    precision: 2,
     calcParams: [14],
     figures: [{ key: 'cmo', title: 'CMO: ', type: 'line' }],
     calc: (dataList: any[], indicator: any) => {
       const [period] = indicator.calcParams;
       const cmoList = new Array(dataList.length).fill(NaN);
-      if (dataList.length <= period) return cmoList.map(v => ({ cmo: v }));
+      if (dataList.length <= period) return dataList.map(() => ({}));
 
       for (let i = period; i < dataList.length; i++) {
         let sumGain = 0;
@@ -581,6 +595,7 @@ export function registerTALibIndicators() {
   registerIndicator({
     name: 'BOP',
     shortName: 'BOP',
+    precision: 2,
     calcParams: [],
     figures: [{ key: 'bop', title: 'BOP: ', type: 'line' }],
     calc: (dataList: any[]) => {
@@ -667,7 +682,7 @@ export function registerTALibIndicators() {
       }
 
       const atrValues: number[] = new Array(dataList.length).fill(NaN);
-      if (dataList.length < period) return atrValues.map(v => ({ natr: v }));
+      if (dataList.length < period) return dataList.map(() => ({}));
 
       let sumTR = 0;
       for (let i = 0; i < period; i++) {
@@ -692,12 +707,14 @@ export function registerTALibIndicators() {
   registerIndicator({
     name: 'STDDEV',
     shortName: 'StdDev',
+    series: 'price',
+    precision: 2,
     calcParams: [20],
     figures: [{ key: 'stdDev', title: 'StdDev: ', type: 'line' }],
     calc: (dataList: any[], indicator: any) => {
       const [period] = indicator.calcParams;
       const stdDevList = new Array(dataList.length).fill(NaN);
-      if (dataList.length < period) return stdDevList.map(v => ({ stdDev: v }));
+      if (dataList.length < period) return dataList.map(() => ({}));
 
       const closes = dataList.map(k => k.close);
       const smaList = getSMA(closes, period);
@@ -720,24 +737,26 @@ export function registerTALibIndicators() {
   } as any);
 
   // 18. Simple Moving Average (SMA)
+  const smaColors = ['#1677FF', '#24FF6A', '#FF9600', '#9D24FF'];
   registerIndicator({
     name: 'SMA',
     shortName: 'SMA',
     calcParams: [5, 10, 30, 60],
     series: 'price',
+    styles: {
+      lines: smaColors.map(color => ({ style: 'solid', smooth: false, size: 1, dashedValue: [2, 2], color }))
+    },
     figures: [
-      { key: 'sma1', title: 'SMA5: ', type: 'line', styles: () => ({ color: '#1677FF' }) },
-      { key: 'sma2', title: 'SMA10: ', type: 'line', styles: () => ({ color: '#24FF6A' }) },
-      { key: 'sma3', title: 'SMA30: ', type: 'line', styles: () => ({ color: '#FF9600' }) },
-      { key: 'sma4', title: 'SMA60: ', type: 'line', styles: () => ({ color: '#9D24FF' }) }
+      { key: 'sma1', title: 'SMA5: ', type: 'line' },
+      { key: 'sma2', title: 'SMA10: ', type: 'line' },
+      { key: 'sma3', title: 'SMA30: ', type: 'line' },
+      { key: 'sma4', title: 'SMA60: ', type: 'line' }
     ],
     regenerateFigures: (calcParams: any[]) => {
-      const colors = ['#1677FF', '#24FF6A', '#FF9600', '#9D24FF'];
       return calcParams.map((p, i) => ({
         key: `sma${i + 1}`,
         title: `SMA${p}: `,
-        type: 'line',
-        styles: () => ({ color: colors[i % colors.length] })
+        type: 'line'
       }));
     },
     calc: (dataList: any[], indicator: any) => {
@@ -769,16 +788,24 @@ export function registerTALibIndicators() {
         key: 'sar',
         title: 'SAR: ',
         type: 'circle',
-        styles: (data: any, indicator: any, defaultStyles: any) => {
-          const current = data.current;
-          const sar = current.indicatorData?.sar ?? Number.MIN_SAFE_INTEGER;
-          const tickerPenData = current.tickerPenData;
-          if (!tickerPenData) return { color: 'rgba(0, 0, 0, 0)' };
-          const halfHL = (tickerPenData.high + tickerPenData.low) / 2;
-          const color = sar < halfHL
-            ? (indicator.styles?.circles?.[0]?.upColor || defaultStyles.circles[0].upColor)
-            : (indicator.styles?.circles?.[0]?.downColor || defaultStyles.circles[0].downColor);
-          return { color };
+        styles: (ctx: any, _indicator?: any, _defaultStyles?: any) => {
+          const data = ctx?.data ?? ctx;
+          const indicator = ctx?.indicator ?? _indicator;
+          const defaultStyles = ctx?.defaultStyles ?? _defaultStyles;
+          const current = data?.current;
+          if (!current) return { color: 'rgba(0, 0, 0, 0)' };
+          const circleStyle = indicator?.styles?.circles?.[0];
+          if (circleStyle?.color) return { color: circleStyle.color };
+          const sar = current.indicatorData?.sar ?? current.sar;
+          const high = current.tickerPenData?.high ?? current.high;
+          const low = current.tickerPenData?.low ?? current.low;
+          if (!Number.isFinite(sar) || !Number.isFinite(high) || !Number.isFinite(low)) {
+            return { color: defaultStyles?.circles?.[0]?.noChangeColor || '#d1d4dc' };
+          }
+          const halfHL = (high + low) / 2;
+          const upColor = circleStyle?.upColor || defaultStyles?.circles?.[0]?.upColor || '#26a69a';
+          const downColor = circleStyle?.downColor || defaultStyles?.circles?.[0]?.downColor || '#ef5350';
+          return { color: sar < halfHL ? upColor : downColor };
         }
       }
     ],
@@ -788,7 +815,7 @@ export function registerTALibIndicators() {
       const step = params[1] > 0.5 ? params[1] / 100 : params[1];
       const maxAf = params[2] > 0.5 ? params[2] / 100 : params[2];
 
-      const result = new Array(dataList.length).fill(null).map(() => ({ sar: undefined as number | undefined }));
+      const result = new Array(dataList.length).fill(null).map(() => ({} as { high?: number; low?: number; sar?: number }));
       if (dataList.length < 2) return result;
 
       let isIncreasing = dataList[1].close > dataList[0].close;
@@ -796,7 +823,7 @@ export function registerTALibIndicators() {
       let ep = isIncreasing ? dataList[0].high : dataList[0].low;
       let af = startAf;
 
-      result[0] = { sar };
+      result[0] = { high: dataList[0].high, low: dataList[0].low, sar: Number.isFinite(sar) ? sar : undefined };
 
       for (let i = 1; i < dataList.length; i++) {
         const current = dataList[i];
@@ -831,9 +858,191 @@ export function registerTALibIndicators() {
             af = startAf;
           }
         }
-        result[i] = { sar: isNaN(sar) ? undefined : sar };
+        result[i] = {
+          high: current.high,
+          low: current.low,
+          sar: Number.isFinite(sar) ? sar : undefined
+        };
       }
       return result;
+    }
+  } as any);
+
+  // 20. Average Price (AVP) - compute turnover fallback from typicalPrice * volume when raw turnover is missing
+  registerIndicator({
+    name: 'AVP',
+    shortName: 'AVP',
+    series: 'price',
+    precision: 2,
+    calcParams: [],
+    figures: [{ key: 'avp', title: 'AVP: ', type: 'line' }],
+    calc: (dataList: any[]) => {
+      let totalTurnover = 0;
+      let totalVolume = 0;
+      return dataList.map((kLineData) => {
+        const high = Number(kLineData.high);
+        const low = Number(kLineData.low);
+        const close = Number(kLineData.close);
+        const typicalPrice = (high + low + close) / 3;
+        const volume = Number(kLineData.volume ?? 0);
+        const rawTurnover = Number(kLineData.turnover);
+        const turnover = Number.isFinite(rawTurnover) && rawTurnover > 0
+          ? rawTurnover
+          : (Number.isFinite(typicalPrice) && Number.isFinite(volume) && volume > 0 ? typicalPrice * volume : 0);
+
+        if (Number.isFinite(volume) && volume > 0 && Number.isFinite(turnover)) {
+          totalTurnover += turnover;
+          totalVolume += volume;
+        }
+        if (totalVolume > 0) {
+          return { avp: totalTurnover / totalVolume };
+        }
+        return Number.isFinite(typicalPrice) ? { avp: typicalPrice } : {};
+      });
+    }
+  } as any);
+
+  // 21. Ease of Movement (EMV) - adaptive volume divisor prevents 1e11 spikes on low-unit-volume assets & applies params[1]
+  registerIndicator({
+    name: 'EMV',
+    shortName: 'EMV',
+    precision: 2,
+    calcParams: [14, 9],
+    figures: [
+      { key: 'emv', title: 'EMV: ', type: 'line' },
+      { key: 'maEmv', title: 'MAEMV: ', type: 'line' }
+    ],
+    calc: (dataList: any[], indicator: any) => {
+      const period = Math.max(1, Math.floor(Number(indicator.calcParams?.[0]) || 14));
+      const maPeriod = Math.max(1, Math.floor(Number(indicator.calcParams?.[1]) || 9));
+      let positiveVolSum = 0;
+      let positiveVolCount = 0;
+      for (let i = 0; i < dataList.length; i++) {
+        const vol = Number(dataList[i]?.volume ?? 0);
+        if (Number.isFinite(vol) && vol > 0) {
+          positiveVolSum += vol;
+          positiveVolCount++;
+        }
+      }
+      const volumeScale = positiveVolCount > 0 ? positiveVolSum / positiveVolCount : 10000;
+
+      const rawEm: number[] = new Array(dataList.length).fill(NaN);
+      for (let i = 1; i < dataList.length; i++) {
+        const cur = dataList[i];
+        const prev = dataList[i - 1];
+        const spread = Number(cur.high) - Number(cur.low);
+        const volume = Number(cur.volume ?? 0);
+        if (!Number.isFinite(spread) || spread <= 0 || !Number.isFinite(volume) || volume <= 0) {
+          rawEm[i] = 0;
+          continue;
+        }
+        const distanceMoved = (Number(cur.high) + Number(cur.low)) / 2 - (Number(prev.high) + Number(prev.low)) / 2;
+        const boxRatio = (volume / volumeScale) / spread;
+        rawEm[i] = boxRatio !== 0 ? distanceMoved / boxRatio : 0;
+      }
+
+      const emvValues = getSMA(rawEm, period);
+      const maEmvValues = getSMA(emvValues, maPeriod);
+
+      return dataList.map((_, i) => ({
+        emv: Number.isFinite(emvValues[i]) ? emvValues[i] : undefined,
+        maEmv: Number.isFinite(maEmvValues[i]) ? maEmvValues[i] : undefined
+      }));
+    }
+  } as any);
+
+  // 22. CR (Energy Index) - sums up/down mid-point differences across params[0] bars properly
+  registerIndicator({
+    name: 'CR',
+    shortName: 'CR',
+    precision: 2,
+    calcParams: [26, 10, 20, 40, 60],
+    figures: [
+      { key: 'cr', title: 'CR: ', type: 'line' },
+      { key: 'ma1', title: 'MA1: ', type: 'line' },
+      { key: 'ma2', title: 'MA2: ', type: 'line' },
+      { key: 'ma3', title: 'MA3: ', type: 'line' },
+      { key: 'ma4', title: 'MA4: ', type: 'line' }
+    ],
+    calc: (dataList: any[], indicator: any) => {
+      const p0 = Math.max(1, Math.floor(Number(indicator.calcParams?.[0]) || 26));
+      const maPeriods = [
+        Math.max(1, Math.floor(Number(indicator.calcParams?.[1]) || 10)),
+        Math.max(1, Math.floor(Number(indicator.calcParams?.[2]) || 20)),
+        Math.max(1, Math.floor(Number(indicator.calcParams?.[3]) || 40)),
+        Math.max(1, Math.floor(Number(indicator.calcParams?.[4]) || 60))
+      ];
+      const forwardShifts = maPeriods.map(m => Math.ceil(m / 2.5 + 1));
+
+      const upDiffs: number[] = new Array(dataList.length).fill(0);
+      const downDiffs: number[] = new Array(dataList.length).fill(0);
+      for (let i = 0; i < dataList.length; i++) {
+        const cur = dataList[i];
+        const prev = i > 0 ? dataList[i - 1] : cur;
+        const prevMid = (Number(prev.high) + Number(prev.low)) / 2;
+        upDiffs[i] = Math.max(0, Number(cur.high) - prevMid);
+        downDiffs[i] = Math.max(0, prevMid - Number(cur.low));
+      }
+
+      const crSeries: number[] = new Array(dataList.length).fill(NaN);
+      let upSum = 0;
+      let downSum = 0;
+      for (let i = 0; i < dataList.length; i++) {
+        upSum += upDiffs[i];
+        downSum += downDiffs[i];
+        if (i >= p0) {
+          upSum -= upDiffs[i - p0];
+          downSum -= downDiffs[i - p0];
+        }
+        if (i >= p0 - 1) {
+          crSeries[i] = downSum > 0 ? (upSum / downSum) * 100 : 0;
+        }
+      }
+
+      const maSeriesList = maPeriods.map(m => getSMA(crSeries, m));
+      return dataList.map((_, i) => {
+        const out: any = {};
+        if (Number.isFinite(crSeries[i])) out.cr = crSeries[i];
+        maSeriesList.forEach((maArr, idx) => {
+          const shiftedIdx = i - forwardShifts[idx];
+          if (shiftedIdx >= 0 && Number.isFinite(maArr[shiftedIdx])) {
+            out[`ma${idx + 1}`] = maArr[shiftedIdx];
+          }
+        });
+        return out;
+      });
+    }
+  } as any);
+
+  // 23. TRIX (Triple Exponentially Smoothed Average) - guard divide-by-zero on oldTr === 0
+  registerIndicator({
+    name: 'TRIX',
+    shortName: 'TRIX',
+    calcParams: [12, 9],
+    figures: [
+      { key: 'trix', title: 'TRIX: ', type: 'line' },
+      { key: 'maTrix', title: 'MATRIX: ', type: 'line' }
+    ],
+    calc: (dataList: any[], indicator: any) => {
+      const period = Math.max(1, Math.floor(Number(indicator.calcParams?.[0]) || 12));
+      const signalPeriod = Math.max(1, Math.floor(Number(indicator.calcParams?.[1]) || 9));
+      const closes = dataList.map(k => Number(k.close));
+      const ema1 = getEMA(closes, period);
+      const ema2 = getEMA(ema1, period);
+      const ema3 = getEMA(ema2, period);
+
+      const trixSeries: number[] = new Array(dataList.length).fill(NaN);
+      for (let i = 1; i < dataList.length; i++) {
+        if (Number.isFinite(ema3[i]) && Number.isFinite(ema3[i - 1]) && ema3[i - 1] !== 0) {
+          trixSeries[i] = ((ema3[i] - ema3[i - 1]) / ema3[i - 1]) * 100;
+        }
+      }
+      const maTrixSeries = getSMA(trixSeries, signalPeriod);
+
+      return dataList.map((_, i) => ({
+        trix: Number.isFinite(trixSeries[i]) ? trixSeries[i] : undefined,
+        maTrix: Number.isFinite(maTrixSeries[i]) ? maTrixSeries[i] : undefined
+      }));
     }
   } as any);
 }

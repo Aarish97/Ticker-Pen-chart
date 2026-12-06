@@ -12,6 +12,8 @@ export interface PriceRangeOptions extends DrawingOptions {
   showPrices?: boolean;
   showRange?: boolean;
   showPercentage?: boolean;
+  filled?: boolean;
+  fillOpacity?: number;
 }
 
 /**
@@ -36,7 +38,7 @@ export class PriceRange extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<PriceRangeOptions> = {}
   ) {
-    const { showPrices, showRange, showPercentage, ...baseOptions } = options;
+    const { showPrices, showRange, showPercentage, filled, fillOpacity, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._priceRangeOptions = {
@@ -44,6 +46,10 @@ export class PriceRange extends Drawing {
       showPrices: showPrices ?? true,
       showRange: showRange ?? true,
       showPercentage: showPercentage ?? true,
+      filled: filled ?? true,
+      fillOpacity: typeof fillOpacity === 'number' && Number.isFinite(fillOpacity)
+        ? Math.max(0, Math.min(1, fillOpacity))
+        : 0.2,
     };
   }
 

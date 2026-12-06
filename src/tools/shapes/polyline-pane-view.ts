@@ -3,7 +3,7 @@ import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'f
 
 import type { Polyline } from './polyline';
 import type { Point } from '../../core/types';
-import { applyStyle, drawControlPoints } from '../../rendering/canvas-utils';
+import { applyStyle, drawControlPoints, drawCrispPillLabel, resolveLabelBadgeStyle, resolveShapeFillStyle } from '../../rendering/canvas-utils';
 
 export class PolylinePaneView implements IPrimitivePaneView {
   private _renderer: PolylinePaneRenderer;
@@ -56,9 +56,14 @@ class PolylinePaneRenderer implements IPrimitivePaneRenderer {
 
     applyStyle(ctx, this._drawing.style, pixelRatio);
 
-    if (this._drawing.isClosed()) {
+    if (this._drawing.isClosed() && options.filled !== false && this._drawing.style.fillColor !== 'transparent') {
       ctx.save();
-      ctx.fillStyle = this._drawing.style.fillColor || 'rgba(41, 98, 255, 0.12)';
+      ctx.fillStyle = resolveShapeFillStyle(
+        this._drawing.style.fillColor || 'rgba(41, 98, 255, 0.12)',
+        this._drawing.style.lineColor,
+        options.fillOpacity,
+        0.16
+      );
       ctx.beginPath();
       ctx.moveTo(points[0].x * pixelRatio, points[0].y * pixelRatio);
       for (let i = 1; i < points.length; i++) {
@@ -80,15 +85,35 @@ class PolylinePaneRenderer implements IPrimitivePaneRenderer {
 
     ctx.stroke();
 
-    // Draw control points if selected
+    const customLabel = options.showLabel !== false ? (options.labelText || '').trim() : '';
+    if (customLabel && points.length > 0) {
+      const avgX = points.reduce((s, p) => s + p.x, 0) / points.length;
+      const avgY = points.reduce((s, p) => s + p.y, 0) / points.length;
+      const badgeStyle = resolveLabelBadgeStyle(options, this._drawing.style.lineColor || '#2962FF', 'rgba(19, 23, 34, 0.86)', true);
+      drawCrispPillLabel(ctx, customLabel, { x: avgX, y: avgY - 14 }, { ...badgeStyle, align: 'center' }, pixelRatio);
+    }
+
+    // Draw persistent subtle vertices when Show Vertices is active or selection/hover highlights
     const state = this._drawing.state;
-    if (state === 'selected' || state === 'editing' || state === 'hovered') {
+    const isHighlighted = state === 'selected' || state === 'editing' || state === 'hovered';
+    const vRad = options.vertexRadius ?? 4;
+    if (options.showVertices && !isHighlighted) {
+      const renderPoints = this._drawing.isClosed() ? points.slice(0, -1) : points;
+      ctx.save();
+      ctx.fillStyle = this._drawing.style.lineColor || '#2962FF';
+      for (const p of renderPoints) {
+        ctx.beginPath();
+        ctx.arc(p.x * pixelRatio, p.y * pixelRatio, Math.max(2, vRad * 0.75) * pixelRatio, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (isHighlighted) {
       const renderPoints = this._drawing.isClosed() ? points.slice(0, -1) : points;
       const controlPoints = renderPoints.map((p, i) => ({
         index: i,
         x: p.x,
         y: p.y,
-        radius: (options.vertexRadius ?? 5),
+        radius: vRad,
       }));
       drawControlPoints(ctx, controlPoints, null, pixelRatio);
     }

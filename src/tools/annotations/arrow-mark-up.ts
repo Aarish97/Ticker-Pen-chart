@@ -10,6 +10,8 @@ import { ArrowMarkUpPaneView } from './arrow-mark-up-pane-view';
  */
 export interface ArrowMarkUpOptions extends DrawingOptions {
   size?: number;
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -35,7 +37,7 @@ export class ArrowMarkUp extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<ArrowMarkUpOptions> = {}
   ) {
-    const { size, ...baseOptions } = options;
+    const { size, showLabel, labelText, ...baseOptions } = options;
 
     // Default to green for bullish
     const defaultStyle: Partial<DrawingStyle> = {
@@ -48,6 +50,8 @@ export class ArrowMarkUp extends Drawing {
     this._arrowOptions = {
       ...this._options,
       size: size ?? 16,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

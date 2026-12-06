@@ -4,7 +4,7 @@ import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'f
 import type { DisjointChannel } from './disjoint-channel';
 import type { Point } from '../../core/types';
 import { extendLineToViewport } from '../../core/geometry';
-import { applyStyle, drawLine, drawControlPoints, drawDashedLine } from '../../rendering/canvas-utils';
+import { applyStyle, drawLine, drawControlPoints, drawDashedLine, drawChannelCustomLabel } from '../../rendering/canvas-utils';
 
 export class DisjointChannelPaneView implements IPrimitivePaneView {
   private _renderer: DisjointChannelPaneRenderer;
@@ -137,6 +137,15 @@ class DisjointChannelPaneRenderer implements IPrimitivePaneRenderer {
 
       drawDashedLine(ctx, drawMidStart, drawMidEnd, [5, 5], pixelRatio);
     }
+
+    drawChannelCustomLabel(
+      ctx,
+      [p1, p2],
+      hasSecondLine && p3 && p4 ? [p3, p4] : [p1, p2],
+      options,
+      this._drawing.style.lineColor || '#2962FF',
+      pixelRatio
+    );
 
     // Draw control handles using standard drawing style if selected/editing
     const state = this._drawing.state;

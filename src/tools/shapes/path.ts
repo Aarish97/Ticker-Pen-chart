@@ -11,6 +11,9 @@ import { PathPaneView } from './path-pane-view';
 export interface PathOptions extends DrawingOptions {
   closed?: boolean;
   filled?: boolean;
+  fillOpacity?: number;
+  showEndArrow?: boolean;
+  arrowSize?: number;
 }
 
 /**
@@ -35,13 +38,16 @@ export class Path extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<PathOptions> = {}
   ) {
-    const { closed, filled, ...baseOptions } = options;
+    const { closed, filled, fillOpacity, showEndArrow, arrowSize, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._pathOptions = {
       ...this._options,
       closed: closed ?? false,
       filled: filled ?? false,
+      fillOpacity: fillOpacity ?? 0.2,
+      showEndArrow: showEndArrow ?? true,
+      arrowSize: arrowSize ?? 10,
     };
   }
 

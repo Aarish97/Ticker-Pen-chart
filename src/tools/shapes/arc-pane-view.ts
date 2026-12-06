@@ -2,7 +2,13 @@ import type { IPrimitivePaneView, IPrimitivePaneRenderer } from 'lightweight-cha
 import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'fancy-canvas';
 
 import type { Arc } from './arc';
-import { drawControlPoints } from '../../rendering/canvas-utils';
+import {
+  applyStyle,
+  drawControlPoints,
+  drawCrispPillLabel,
+  resolveLabelBadgeStyle,
+  resolveShapeFillStyle,
+} from '../../rendering/canvas-utils';
 
 export class ArcPaneView implements IPrimitivePaneView {
   private _renderer: ArcPaneRenderer;
@@ -52,11 +58,7 @@ class ArcPaneRenderer implements IPrimitivePaneRenderer {
     const style = this._drawing.style;
 
     ctx.save();
-    ctx.setLineDash([]);
-
-    // Draw stroke style configuration
-    ctx.strokeStyle = style.lineColor;
-    ctx.lineWidth = style.lineWidth * pixelRatio;
+    applyStyle(ctx, style, pixelRatio);
 
     if (params.isCollinear) {
       ctx.beginPath();
@@ -78,8 +80,13 @@ class ArcPaneRenderer implements IPrimitivePaneRenderer {
     const options = this._drawing.arcOptions;
 
     // Draw fill if enabled (circular segment)
-    if (options.filled && style.fillColor) {
-      ctx.fillStyle = style.fillColor;
+    if (options.filled !== false && style.fillColor !== 'transparent') {
+      ctx.fillStyle = resolveShapeFillStyle(
+        style.fillColor,
+        style.lineColor,
+        options.fillOpacity,
+        0.2
+      );
       ctx.beginPath();
       ctx.arc(
         center.x * pixelRatio,
@@ -106,6 +113,21 @@ class ArcPaneRenderer implements IPrimitivePaneRenderer {
     ctx.stroke();
 
     ctx.restore();
+
+    const customLabel = options.showLabel !== false ? (options.labelText || '').trim() : '';
+    if (customLabel) {
+      const midPt = this._drawing.anchorToPixel(this._drawing.anchors[2], viewport);
+      if (midPt) {
+        const badgeStyle = resolveLabelBadgeStyle(options, style.lineColor || '#2962FF', 'rgba(19, 23, 34, 0.86)', true);
+        drawCrispPillLabel(
+          ctx,
+          customLabel,
+          { x: midPt.x, y: midPt.y - 14 },
+          { ...badgeStyle, align: 'center' },
+          pixelRatio
+        );
+      }
+    }
 
     // Draw control points if selected
     const state = this._drawing.state;

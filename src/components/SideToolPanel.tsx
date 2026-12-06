@@ -22,23 +22,25 @@ import {
   ChevronRight,
   PenTool,
   Smile,
-  GripVertical,
-  X
+  GripVertical
 } from 'lucide-react';
 import { performZoomOutStep, getZoomHistoryCount, checkAndClosePolyline, dispatchOverlaySettings } from '../ticker-pen-adapter-bridge';
-import { EmojiStickerPicker } from './EmojiStickerPicker';
+import { EmojiStickerPicker, preloadEmojiSprite } from './EmojiStickerPicker';
+import { announcePanelOpen, subscribeCloseOtherPanels } from '../utils/panelCoordinator';
+import { isLightChrome, setChromeThemeMode, subscribeChromeTheme } from '../utils/themeManager';
+import { getFullscreenElement, usePortalContainer } from '../utils/fullscreenPortal';
 import {
   ALL_SHORTCUT_DEFINITIONS,
   getCustomShortcuts,
   matchesShortcut,
-  getShortcutForToolKey
+  getShortcutForToolKey,
+  getShortcutForActionKey,
+  isShortcutRecording
 } from '../utils/shortcutManager';
 
 /** Returns true when the chrome UI is in light mode */
 function isLightChromeTheme(): boolean {
-  if (typeof document === 'undefined') return false;
-  return document.body.getAttribute('data-chrome-theme') === 'light' || 
-         document.documentElement.getAttribute('data-chrome-theme') === 'light';
+  return isLightChrome();
 }
 
 interface SideToolPanelProps {
@@ -46,15 +48,15 @@ interface SideToolPanelProps {
   setIsOpen: (isOpen: boolean) => void;
 }
 
-function renderToolSvgIcon(key: string) {
+function renderToolSvgIcon(key: string, size = 20) {
   const Icon = sidebarIcons[key];
   if (Icon && key !== 'dot') {
-    return <Icon width={20} height={20} />;
+    return <Icon width={size} height={size} />;
   }
   switch (key) {
     case 'cross':
       return (
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
           <line x1="12" y1="4" x2="12" y2="9" />
           <line x1="12" y1="15" x2="12" y2="20" />
           <line x1="4" y1="12" x2="9" y2="12" />
@@ -63,13 +65,13 @@ function renderToolSvgIcon(key: string) {
       );
     case 'dot':
       return (
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
           <circle cx="12" cy="12" r="3.5" fill="currentColor" />
         </svg>
       );
     case 'textBox':
       return (
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <rect x="3" y="3" width="20" height="20" rx="2" strokeWidth="2" style={{ display: key === 'textBox' ? 'block' : 'none' }} />
           <polyline points="6 9 6 6 18 6 18 9" />
           <line x1="12" y1="6" x2="12" y2="18" />
@@ -78,7 +80,7 @@ function renderToolSvgIcon(key: string) {
       );
     default:
       return (
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <circle cx="4" cy="18" r="2" fill="currentColor" />
           <circle cx="20" cy="6" r="2" fill="currentColor" />
           <line x1="5.5" y1="16.5" x2="18.5" y2="7.5" />
@@ -191,6 +193,17 @@ const toolGroups: ToolGroup[] = [
     icon: Waves,
     sections: [
       {
+        name: 'PATTERNS',
+        items: [
+          { key: 'xabcdPattern', label: 'XABCD Pattern' },
+          { key: 'cypherPattern', label: 'Cypher Pattern' },
+          { key: 'headAndShoulders', label: 'Head and Shoulders' },
+          { key: 'abcdPattern', label: 'ABCD Pattern' },
+          { key: 'trianglePattern', label: 'Triangle Pattern' },
+          { key: 'threeDrivesPattern', label: 'Three Drives Pattern' }
+        ]
+      },
+      {
         name: 'ELLIOTT WAVES',
         items: [
           { key: 'elliottImpulseWave', label: 'Elliott Impulse Wave (12345)' },
@@ -199,6 +212,14 @@ const toolGroups: ToolGroup[] = [
           { key: 'elliottDoubleComboWave', label: 'Elliott Double Combo Wave (WXY)' },
           { key: 'elliottTripleComboWave', label: 'Elliott Triple Combo Wave (WXYXZ)' },
           { key: 'elliottWavePath', label: 'Elliott Wave Path' }
+        ]
+      },
+      {
+        name: 'CYCLES',
+        items: [
+          { key: 'cyclicLines', label: 'Cyclic Lines' },
+          { key: 'timeCycles', label: 'Time Cycles' },
+          { key: 'sineLine', label: 'Sine Line' }
         ]
       }
     ]
@@ -215,7 +236,16 @@ const toolGroups: ToolGroup[] = [
           { key: 'shortPosition', label: 'Short Position' },
           { key: 'forecast', label: 'Forecast' },
           { key: 'barsPattern', label: 'Bars Pattern' },
-          { key: 'projection', label: 'Projection' }
+          { key: 'ghostFeed', label: 'Ghost Feed' },
+          { key: 'sector', label: 'Sector' }
+        ]
+      },
+      {
+        name: 'VOLUME-BASED',
+        items: [
+          { key: 'anchoredVwap', label: 'Anchored VWAP' },
+          { key: 'fixedRangeVolumeProfile', label: 'Fixed Range Volume Profile' },
+          { key: 'anchoredVolumeProfile', label: 'Anchored Volume Profile' }
         ]
       },
       {
@@ -267,6 +297,8 @@ const toolGroups: ToolGroup[] = [
         items: [
           { key: 'text', label: 'Text' },
           { key: 'anchoredText', label: 'Anchored Text' },
+          { key: 'textBox', label: 'Text Box' },
+          { key: 'note', label: 'Note' },
           { key: 'priceNote', label: 'Price Note' },
           { key: 'priceLabel', label: 'Price Label' },
           { key: 'flagMark', label: 'Flag Mark' },
@@ -334,12 +366,17 @@ const toolMapping: Record<string, string> = {
   'modifiedSchiff': 'modified-schiff-pitchfork',
   'inside': 'inside-pitchfork',
 
-  // Forecasting
+  // Forecasting & Volume-Based
   'longPosition': 'long-position',
   'shortPosition': 'short-position',
   'forecast': 'forecast',
   'barsPattern': 'bars-pattern',
-  'projection': 'projection',
+  'ghostFeed': 'ghost-feed',
+  'sector': 'sector',
+  'projection': 'sector',
+  'anchoredVwap': 'anchored-vwap',
+  'fixedRangeVolumeProfile': 'fixed-range-volume-profile',
+  'anchoredVolumeProfile': 'anchored-volume-profile',
   'priceRange': 'price-range',
   'dateRange': 'date-range',
   'datePriceRange': 'date-price-range',
@@ -361,6 +398,7 @@ const toolMapping: Record<string, string> = {
   'text': 'text-annotation',
   'textBox': 'text-box',
   'anchoredText': 'anchored-text',
+  'note': 'note',
   'priceNote': 'price-note',
   'priceLabel': 'price-label',
   'flagMark': 'flag-mark',
@@ -374,17 +412,26 @@ const toolMapping: Record<string, string> = {
   'arrowMarkUp': 'arrow-mark-up',
   'arrowMarkDown': 'arrow-mark-down',
 
-  // Elliott Waves
+  // Patterns, Elliott Waves & Cycles
+  'xabcdPattern': 'xabcd-pattern',
+  'cypherPattern': 'cypher-pattern',
+  'headAndShoulders': 'head-and-shoulders',
+  'abcdPattern': 'abcd-pattern',
+  'trianglePattern': 'triangle-pattern',
+  'threeDrivesPattern': 'three-drives-pattern',
   'elliottImpulseWave': 'elliott-impulse-wave',
   'elliottCorrectionWave': 'elliott-correction-wave',
   'elliottTriangleWave': 'elliott-triangle-wave',
   'elliottTripleComboWave': 'elliott-triple-combo-wave',
   'elliottDoubleComboWave': 'elliott-double-combo-wave',
   'elliottWavePath': 'elliott-wave-path',
+  'cyclicLines': 'cyclic-lines',
+  'timeCycles': 'time-cycles',
+  'sineLine': 'sine-line',
   'emoji': 'emoji'
 };
 
-export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }: SideToolPanelProps) {
+export default function SideToolPanel({ isOpen, setIsOpen: _setIsOpen }: SideToolPanelProps) {
   const [activeTool, setActiveTool] = useState<string | null>('cross');
   const [activePopover, setActivePopover] = useState<string | null>(null);
   
@@ -429,36 +476,30 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
     return () => window.removeEventListener('custom-shortcuts-updated', handleShortcutsUpdate);
   }, []);
 
-  const [chromeTheme, setChromeTheme] = useState<'light' | 'dark'>(() => {
-    if (typeof document !== 'undefined') {
-      return (document.body.getAttribute('data-chrome-theme') === 'light' ||
-              document.documentElement.getAttribute('data-chrome-theme') === 'light') ? 'light' : 'dark';
-    }
-    return 'dark';
-  });
+  const [chromeTheme, setChromeTheme] = useState<'light' | 'dark'>(() => (isLightChrome() ? 'light' : 'dark'));
+  const portalContainer = usePortalContainer();
+  const isFullscreen = Boolean(getFullscreenElement());
 
   useEffect(() => {
-    const handleThemeChange = (e: any) => {
-      setChromeTheme(e.detail?.effective === 'light' ? 'light' : 'dark');
-    };
-    window.addEventListener('chrome-theme-changed', handleThemeChange);
+    return subscribeChromeTheme((effective) => setChromeTheme(effective));
+  }, []);
 
-    const checkTheme = () => {
-      const isLightMode = document.body.getAttribute('data-chrome-theme') === 'light' || 
-                          document.documentElement.getAttribute('data-chrome-theme') === 'light';
-      setChromeTheme(isLightMode ? 'light' : 'dark');
-    };
-
-    const observer = new MutationObserver(checkTheme);
-    if (typeof document !== 'undefined') {
-      observer.observe(document.body, { attributes: true, attributeFilter: ['data-chrome-theme', 'class'] });
-      observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-chrome-theme', 'class'] });
+  // Preload unified emoji WebP sprite during browser idle so opening Emoji tool is instantaneous
+  useEffect(() => {
+    const win = window as any;
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(() => preloadEmojiSprite(), { timeout: 1500 });
+      return () => win.cancelIdleCallback?.(id);
     }
+    const timer = window.setTimeout(() => preloadEmojiSprite(), 400);
+    return () => window.clearTimeout(timer);
+  }, []);
 
-    return () => {
-      window.removeEventListener('chrome-theme-changed', handleThemeChange);
-      observer.disconnect();
-    };
+  useEffect(() => {
+    return subscribeCloseOtherPanels('side-popover', 'menu', () => {
+      setActivePopover(null);
+      activeAnchorElRef.current = null;
+    });
   }, []);
 
   const [drawingsCount, setDrawingsCount] = useState<number>(0);
@@ -613,11 +654,30 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
 
   // Global custom keyboard shortcuts, Shift-hold-to-measure & Esc cancellation
   useEffect(() => {
+    const SIMPLE_ACTION_EVENTS: Record<string, string> = {
+      undo: 'trigger-undo',
+      redo: 'trigger-redo',
+      deleteSelected: 'trigger-delete-selected',
+      createAlert: 'open-create-alert',
+      toggleAlertsDrawer: 'toggle-alerts-drawer',
+      openSymbolSearch: 'open-symbol-search',
+      openIndicators: 'open-custom-indicators',
+      toggleReplay: 'toggle-bar-replay',
+      takeScreenshot: 'trigger-custom-screenshot',
+      toggleFullscreen: 'toggle-chart-fullscreen',
+      openLayoutPicker: 'toggle-layout-picker',
+      openSettings: 'toggle-custom-settings',
+      toggleDrawingToolbar: 'toggle-drawing-toolbar',
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isShortcutRecording()) return;
+
       const activeEl = document.activeElement;
       const isInput = activeEl && (
         activeEl.tagName === 'INPUT' ||
         activeEl.tagName === 'TEXTAREA' ||
+        activeEl.tagName === 'SELECT' ||
         activeEl.hasAttribute('contenteditable') ||
         activeEl.classList.contains('custom-shortcut-recorder')
       );
@@ -635,12 +695,11 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
 
       if (e.key === 'Escape') {
         const activeChart = (window as any).__active_chart_instance__;
-        let polylineSaved = false;
         if (activeChart && activeChart._chartStore) {
           const info = activeChart._chartStore.getProgressOverlayInfo();
           if (info) {
             const overlay = info.overlay;
-            if (overlay && (overlay.name === 'polyline' || overlay.name === 'path') && overlay.isDrawing()) {
+            if (overlay && (overlay.name === 'polyline' || overlay.name === 'path' || overlay.name === 'ghost-feed') && overlay.isDrawing()) {
               if (overlay.points && overlay.points.length >= 2) {
                 checkAndClosePolyline(overlay);
                 overlay.forceComplete();
@@ -648,7 +707,6 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
                 if (typeof overlay.onDrawEnd === 'function') {
                   try { overlay.onDrawEnd({ overlay, chart: activeChart }); } catch { }
                 }
-                polylineSaved = true;
               }
             }
           }
@@ -675,17 +733,13 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
             return;
           }
 
-          if (def.type === 'action') {
+          if (def.type === 'action' && def.actionKey) {
+            const simpleEvent = SIMPLE_ACTION_EVENTS[def.actionKey];
+            if (simpleEvent) {
+              window.dispatchEvent(new CustomEvent(simpleEvent));
+              return;
+            }
             switch (def.actionKey) {
-              case 'undo':
-                window.dispatchEvent(new CustomEvent('trigger-undo'));
-                break;
-              case 'redo':
-                window.dispatchEvent(new CustomEvent('trigger-redo'));
-                break;
-              case 'deleteSelected':
-                window.dispatchEvent(new CustomEvent('trigger-delete-selected'));
-                break;
               case 'deleteAllDrawings':
                 handleRemoveDrawings();
                 break;
@@ -703,11 +757,20 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
                 break;
               case 'resetZoom': {
                 const activeChart = (window as any).__active_chart_instance__;
-                if (activeChart) performZoomOutStep();
+                if (activeChart) {
+                  if (getZoomHistoryCount() > 0) performZoomOutStep();
+                  else window.dispatchEvent(new CustomEvent('trigger-reset-chart-scale'));
+                }
                 break;
               }
-              case 'togglePaperTrade':
-                window.dispatchEvent(new CustomEvent('toggle-paper-trade-overlay'));
+              case 'toggleTheme':
+                setChromeThemeMode(isLightChromeTheme() ? 'dark' : 'light');
+                break;
+              case 'quickBuy':
+                window.dispatchEvent(new CustomEvent('trigger-quick-order', { detail: { side: 'buy' } }));
+                break;
+              case 'quickSell':
+                window.dispatchEvent(new CustomEvent('trigger-quick-order', { detail: { side: 'sell' } }));
                 break;
             }
             return;
@@ -717,6 +780,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
+      if (isShortcutRecording()) return;
       if (e.key === 'Shift' && isShiftHeldMeasureRef.current) {
         isShiftHeldMeasureRef.current = false;
         const activeChart = (window as any).__active_chart_instance__;
@@ -863,6 +927,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
       if (!pt) return;
 
       isPainting = true;
+      (window as any).__is_freehand_painting__ = true;
       overlayId = mappedKey + '_' + Date.now();
       pointsArray = [pt];
       lastPoint = pt;
@@ -923,6 +988,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
     const handleMouseUp = () => {
       if (!isPainting) return;
       isPainting = false;
+      (window as any).__is_freehand_painting__ = false;
 
       window.removeEventListener('mousemove', handleMouseMove, { capture: true });
       window.removeEventListener('mouseup', handleMouseUp, { capture: true });
@@ -965,6 +1031,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
     container.addEventListener('mousedown', handleMouseDown, true);
 
     return () => {
+      (window as any).__is_freehand_painting__ = false;
       container.style.cursor = originalCursor;
       container.removeEventListener('mousedown', handleMouseDown, true);
       window.removeEventListener('mousemove', handleMouseMove, { capture: true });
@@ -981,7 +1048,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
         const info = activeChart._chartStore.getProgressOverlayInfo();
         if (info) {
           const overlay = info.overlay;
-          if (overlay && (overlay.name === 'polyline' || overlay.name === 'path') && overlay.isDrawing()) {
+          if (overlay && (overlay.name === 'polyline' || overlay.name === 'path' || overlay.name === 'ghost-feed') && overlay.isDrawing()) {
             if (overlay.points && overlay.points.length >= 2) {
               checkAndClosePolyline(overlay);
               overlay.forceComplete();
@@ -1105,7 +1172,8 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
           }
         }
 
-        activeChart.createOverlay({ name: '' });
+        // Cursor modes do not need a drawing overlay. Creating an unnamed
+        // overlay here can leave a stale layer over the chart after switching.
       } else if (mappedKey !== 'brush' && mappedKey !== 'highlighter') {
         activeChart.createOverlay({ name: mappedKey });
       } else {
@@ -1304,65 +1372,39 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
     };
   }, [activePopover]);
 
-  const openMagnetPopover = (targetEl: HTMLElement) => {
-    if (activePopover === 'magnet') {
+  const openPopoverPanel = (
+    popoverId: string,
+    targetEl: HTMLElement,
+    width: number,
+    height: number,
+    forceOpen: boolean = false
+  ) => {
+    if (!forceOpen && activePopover === popoverId) {
       setActivePopover(null);
       activeAnchorElRef.current = null;
       return;
     }
+    announcePanelOpen('side-popover', 'menu');
     activeAnchorElRef.current = targetEl;
-    const coords = calculatePopoverPlacement(targetEl, 130, 90);
+    const coords = calculatePopoverPlacement(targetEl, width, height);
     setPopoverCoords(coords);
-    setActivePopover('magnet');
+    setActivePopover(popoverId);
   };
 
-  const openDeletePopover = (targetEl: HTMLElement) => {
-    if (activePopover === 'delete') {
-      setActivePopover(null);
-      activeAnchorElRef.current = null;
-      return;
-    }
-    activeAnchorElRef.current = targetEl;
-    const coords = calculatePopoverPlacement(targetEl, 260, 140);
-    setPopoverCoords(coords);
-    setActivePopover('delete');
-  };
+  const openMagnetPopover = (targetEl: HTMLElement) =>
+    openPopoverPanel('magnet', targetEl, 130, 90);
 
-  const openVisibilityPopover = (targetEl: HTMLElement) => {
-    if (activePopover === 'visibility') {
-      setActivePopover(null);
-      activeAnchorElRef.current = null;
-      return;
-    }
-    activeAnchorElRef.current = targetEl;
-    const coords = calculatePopoverPlacement(targetEl, 150, 150);
-    setPopoverCoords(coords);
-    setActivePopover('visibility');
-  };
+  const openDeletePopover = (targetEl: HTMLElement) =>
+    openPopoverPanel('delete', targetEl, 260, 140);
 
-  const openGroupPopover = (groupId: string, targetEl: HTMLElement, forceOpen: boolean = false) => {
-    if (!forceOpen && activePopover === groupId) {
-      setActivePopover(null);
-      activeAnchorElRef.current = null;
-      return;
-    }
-    activeAnchorElRef.current = targetEl;
-    const coords = calculatePopoverPlacement(targetEl, 260, 450);
-    setPopoverCoords(coords);
-    setActivePopover(groupId);
-  };
+  const openVisibilityPopover = (targetEl: HTMLElement) =>
+    openPopoverPanel('visibility', targetEl, 150, 150);
 
-  const openEmojiPopover = (targetEl: HTMLElement) => {
-    if (activePopover === 'emoji') {
-      setActivePopover(null);
-      activeAnchorElRef.current = null;
-      return;
-    }
-    activeAnchorElRef.current = targetEl;
-    const coords = calculatePopoverPlacement(targetEl, 350, 460);
-    setPopoverCoords(coords);
-    setActivePopover('emoji');
-  };
+  const openGroupPopover = (groupId: string, targetEl: HTMLElement, forceOpen: boolean = false) =>
+    openPopoverPanel(groupId, targetEl, 260, 450, forceOpen);
+
+  const openEmojiPopover = (targetEl: HTMLElement) =>
+    openPopoverPanel('emoji', targetEl, 350, 460);
 
   const handleToolButtonClick = (
     groupId: string,
@@ -1414,6 +1456,8 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
   };
 
   const isLight = chromeTheme === 'light';
+  const withShortcutHint = (label: string, shortcut: string) =>
+    shortcut ? `${label} (${shortcut})` : label;
 
   return (
     <div
@@ -1427,14 +1471,14 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
         backgroundColor: isLight ? '#f8f9fd' : '#000000',
         border: 'none',
         zIndex: 100000,
-        display: 'flex',
+        display: isOpen ? 'flex' : 'none',
         flexDirection: 'column',
         alignItems: 'center',
         color: isLight ? '#131722' : '#d1d4dc',
         userSelect: 'none',
         overflowY: 'auto',
         overflowX: 'hidden',
-        padding: '8px 0 2px 0',
+        padding: isFullscreen ? '8px 0 8px 0' : '8px 0 2px 0',
         boxSizing: 'border-box'
       }}
       onScroll={updateActivePopoverPosition}
@@ -1480,7 +1524,12 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
                 onDoubleClick={(e) => handleToolButtonDoubleClick(group.id, e)}
                 onMouseEnter={() => setHoveredButtonKey(`${group.id}-main`)}
                 onMouseLeave={() => setHoveredButtonKey(`${group.id}-row`)}
-                title={`${group.name} (Single click: select tool | Rapid double click: open sub panel)`}
+                data-accent-tone={isGroupActive ? 'blue' : undefined}
+                title={(() => {
+                  const activeItemLabel =
+                    group.sections.flatMap(s => s.items).find(i => i.key === currentToolKey)?.label || group.name;
+                  return withShortcutHint(activeItemLabel, getShortcutForToolKey(currentToolKey, customShortcuts));
+                })()}
                 style={{
                   width: '34px',
                   height: '34px',
@@ -1514,6 +1563,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
                   }}
                   onMouseEnter={() => setHoveredButtonKey(`${group.id}-arrow`)}
                   onMouseLeave={() => setHoveredButtonKey(`${group.id}-row`)}
+                  data-accent-tone={activePopover === group.id ? 'arrow-open' : undefined}
                   title={`Open ${group.name} tools list`}
                   style={{
                     position: 'absolute',
@@ -1561,11 +1611,16 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
       <button
         onClick={(e) => {
           e.stopPropagation();
+          preloadEmojiSprite();
           openEmojiPopover(e.currentTarget);
         }}
-        onMouseEnter={() => setHoveredButtonKey('emoji-main')}
+        onMouseEnter={() => {
+          preloadEmojiSprite();
+          setHoveredButtonKey('emoji-main');
+        }}
         onMouseLeave={() => setHoveredButtonKey(null)}
-        title="2D Emojis & Stickers"
+        data-accent-tone={activeTool === 'emoji' || activePopover === 'emoji' ? 'blue' : undefined}
+        title={withShortcutHint('2D Emojis & Stickers', getShortcutForToolKey('emoji', customShortcuts))}
         style={{
           backgroundColor: activeTool === 'emoji' || activePopover === 'emoji' ? 'rgba(41, 98, 255, 0.12)' : (hoveredButtonKey === 'emoji-main' ? (isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)') : 'transparent'),
           border: 'none',
@@ -1593,6 +1648,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
         onClick={() => handleSelectTool('measure')}
         onMouseEnter={() => setHoveredButtonKey('measure-main')}
         onMouseLeave={() => setHoveredButtonKey(null)}
+        data-accent-tone={activeTool === 'measure' ? 'blue' : undefined}
         title={`Measure (${getShortcutForToolKey('measure', customShortcuts) || 'Hold Shift / Shift + M'})`}
         style={{
           backgroundColor: activeTool === 'measure' ? 'rgba(41, 98, 255, 0.12)' : (hoveredButtonKey === 'measure-main' ? (isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)') : 'transparent'),
@@ -1618,7 +1674,8 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
         onClick={() => handleSelectTool('zoomInBox')}
         onMouseEnter={() => setHoveredButtonKey('zoomInBox-main')}
         onMouseLeave={() => setHoveredButtonKey(null)}
-        title="Zoom In (Draw box to zoom in)"
+        data-accent-tone={activeTool === 'zoomInBox' ? 'blue' : undefined}
+        title={withShortcutHint('Zoom In (Draw box to zoom in)', getShortcutForToolKey('zoomInBox', customShortcuts))}
         style={{
           backgroundColor: activeTool === 'zoomInBox' ? 'rgba(41, 98, 255, 0.12)' : (hoveredButtonKey === 'zoomInBox-main' ? (isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)') : 'transparent'),
           border: 'none',
@@ -1643,7 +1700,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
         onClick={() => performZoomOutStep()}
         onMouseEnter={() => setHoveredButtonKey('zoomOut-main')}
         onMouseLeave={() => setHoveredButtonKey(null)}
-        title={`Zoom Out (${zoomCount} zoom step${zoomCount > 1 ? 's' : ''} remaining)`}
+        title={withShortcutHint(`Zoom Out (${zoomCount} zoom step${zoomCount > 1 ? 's' : ''} remaining)`, getShortcutForActionKey('resetZoom', customShortcuts))}
         style={{
           backgroundColor: hoveredButtonKey === 'zoomOut-main' ? (isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)') : 'transparent',
           border: 'none',
@@ -1691,6 +1748,13 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
       {/* Divider separating utilities from action controls */}
       <div style={{ width: '24px', height: '1px', backgroundColor: isLight ? '#e0e3eb' : 'rgba(255, 255, 255, 0.06)', margin: '4px 0', flexShrink: 0 }} />
 
+      {isFullscreen && (
+        <div
+          className="sidebar-fullscreen-bottom-spacer"
+          style={{ flex: '1 1 auto', minHeight: '4px', width: '100%' }}
+        />
+      )}
+
       {/* Magnet button inside rounded square container with a sub-panel toggle arrow */}
       <div
         className="sidebar-magnet-container"
@@ -1712,7 +1776,11 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
           onClick={handleToggleMagnet}
           onMouseEnter={() => setHoveredButtonKey('magnet-main')}
           onMouseLeave={() => setHoveredButtonKey('magnet-row')}
-          title={`Magnet: ${magnetMode === 'normal' ? 'Off' : magnetMode === 'weak_magnet' ? 'Weak' : 'Strong'}`}
+          data-accent-tone={magnetMode !== 'normal' ? 'blue' : undefined}
+          title={withShortcutHint(
+            `Magnet: ${magnetMode === 'normal' ? 'Off' : magnetMode === 'weak_magnet' ? 'Weak' : 'Strong'}`,
+            getShortcutForActionKey('toggleMagnet', customShortcuts)
+          )}
           style={{
             width: '34px',
             height: '34px',
@@ -1744,6 +1812,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
             }}
             onMouseEnter={() => setHoveredButtonKey('magnet-arrow')}
             onMouseLeave={() => setHoveredButtonKey('magnet-row')}
+            data-accent-tone={activePopover === 'magnet' ? 'arrow-open' : undefined}
             title="Choose Magnet Mode"
             style={{
               position: 'absolute',
@@ -1789,7 +1858,11 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
         onClick={() => setIsStayInDrawingMode(prev => !prev)}
         onMouseEnter={() => setHoveredButtonKey('stayInDrawingMode-main')}
         onMouseLeave={() => setHoveredButtonKey(null)}
-        title={isStayInDrawingMode ? 'Unlock Drawing Mode' : 'Stay in Drawing Mode'}
+        data-accent-tone={isStayInDrawingMode ? 'blue' : undefined}
+        title={withShortcutHint(
+          isStayInDrawingMode ? 'Unlock Drawing Mode' : 'Stay in Drawing Mode',
+          getShortcutForActionKey('toggleStayInDrawingMode', customShortcuts)
+        )}
         style={{
           backgroundColor: isStayInDrawingMode ? 'rgba(41, 98, 255, 0.12)' : (hoveredButtonKey === 'stayInDrawingMode-main' ? (isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)') : 'transparent'),
           border: 'none',
@@ -1818,7 +1891,11 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
         onClick={handleToggleLockAll}
         onMouseEnter={() => setHoveredButtonKey('lockAll-main')}
         onMouseLeave={() => setHoveredButtonKey(null)}
-        title={isLockAll ? 'Unlock All Drawings' : 'Lock All Drawings'}
+        data-accent-tone={isLockAll ? 'blue' : undefined}
+        title={withShortcutHint(
+          isLockAll ? 'Unlock All Drawings' : 'Lock All Drawings',
+          getShortcutForActionKey('toggleLockAll', customShortcuts)
+        )}
         style={{
           backgroundColor: isLockAll ? 'rgba(41, 98, 255, 0.12)' : (hoveredButtonKey === 'lockAll-main' ? (isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)') : 'transparent'),
           border: 'none',
@@ -1873,15 +1950,17 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
           }}
           onMouseEnter={() => setHoveredButtonKey('visibility-main')}
           onMouseLeave={() => setHoveredButtonKey('visibility-row')}
-          title={
-            visibilityState === 'show_all' 
-              ? 'Hide Drawings' 
-              : visibilityState === 'hide_drawings' 
+          data-accent-tone={visibilityState !== 'show_all' ? 'danger' : undefined}
+          title={withShortcutHint(
+            visibilityState === 'show_all'
+              ? 'Hide Drawings'
+              : visibilityState === 'hide_drawings'
               ? 'Hide Indicators (Drawings Hidden)'
               : visibilityState === 'hide_indicators'
               ? 'Hide All (Indicators Hidden)'
-              : 'Show All (All Hidden)'
-          }
+              : 'Show All (All Hidden)',
+            getShortcutForActionKey('toggleHideDrawings', customShortcuts)
+          )}
           style={{
             width: '34px',
             height: '34px',
@@ -1910,6 +1989,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
             }}
             onMouseEnter={() => setHoveredButtonKey('visibility-arrow')}
             onMouseLeave={() => setHoveredButtonKey('visibility-row')}
+            data-accent-tone={activePopover === 'visibility' ? 'arrow-open' : undefined}
             title="Hide Options"
             style={{
               position: 'absolute',
@@ -1978,7 +2058,8 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
           }}
           onMouseEnter={() => setHoveredButtonKey('delete-main')}
           onMouseLeave={() => setHoveredButtonKey('delete-row')}
-          title="Remove drawings and indicators"
+          data-accent-tone={(activePopover === 'delete' || hoveredButtonKey === 'delete-main') ? 'danger' : undefined}
+          title={withShortcutHint('Remove drawings and indicators', getShortcutForActionKey('deleteAllDrawings', customShortcuts))}
           style={{
             width: '34px',
             height: '34px',
@@ -2011,6 +2092,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
             }}
             onMouseEnter={() => setHoveredButtonKey('delete-arrow')}
             onMouseLeave={() => setHoveredButtonKey('delete-row')}
+            data-accent-tone={activePopover === 'delete' ? 'arrow-open' : undefined}
             title="Remove options"
             style={{
               position: 'absolute',
@@ -2056,6 +2138,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
         onClick={() => setShowFavoritesToolbar(prev => !prev)}
         onMouseEnter={() => setHoveredButtonKey('favorites-main')}
         onMouseLeave={() => setHoveredButtonKey(null)}
+        data-accent-tone={(showFavoritesToolbar || hoveredButtonKey === 'favorites-main') ? 'gold' : undefined}
         title="Favorites Toolbar"
         style={{
           backgroundColor: showFavoritesToolbar ? 'rgba(245, 197, 24, 0.12)' : (hoveredButtonKey === 'favorites-main' ? (isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)') : 'transparent'),
@@ -2077,7 +2160,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
       </button>
 
       {/* Sub-Panel Overlay (Flyout Menu matching TradingView) */}
-      {activePopover === 'magnet' && (() => {
+      {activePopover === 'magnet' && portalContainer && (() => {
         const isLight = isLightChromeTheme();
         return createPortal(
           <div
@@ -2160,11 +2243,11 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
               Strong Magnet
             </div>
           </div>,
-          document.body
+          portalContainer
         );
       })()}
 
-      {activePopover === 'delete' && (() => {
+      {activePopover === 'delete' && portalContainer && (() => {
         const isLight = isLightChromeTheme();
         return createPortal(
           <div
@@ -2282,11 +2365,11 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
               <span style={{ fontSize: '11px', color: '#787b86' }}>{drawingsCount + indicatorsCount}</span>
             </div>
           </div>,
-          document.body
+          portalContainer
         );
       })()}
 
-      {activePopover === 'visibility' && (() => {
+      {activePopover === 'visibility' && portalContainer && (() => {
         const isLight = isLightChromeTheme();
         return createPortal(
           <div
@@ -2427,11 +2510,11 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
               Show All
             </div>
           </div>,
-          document.body
+          portalContainer
         );
       })()}
 
-      {activePopover === 'emoji' && createPortal(
+      {activePopover === 'emoji' && portalContainer && createPortal(
         <div
           ref={popoverRef}
           className="custom-tool-popover-menu"
@@ -2455,7 +2538,9 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
                 (window as any).__local_2d_emoji_cache = {};
               }
               const preImg = new Image();
+              preImg.decoding = 'async';
               preImg.src = localSrc;
+              preImg.decode?.().catch(() => {});
               (window as any).__local_2d_emoji_cache[localSrc] = preImg;
 
               handleSelectTool('emoji');
@@ -2464,10 +2549,10 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
             onClose={() => setActivePopover(null)}
           />
         </div>,
-        document.body
+        portalContainer
       )}
 
-      {activePopover && activePopover !== 'magnet' && activePopover !== 'delete' && (() => {
+      {activePopover && activePopover !== 'magnet' && activePopover !== 'delete' && activePopover !== 'visibility' && activePopover !== 'emoji' && portalContainer && (() => {
         const currentGroup = toolGroups.find(g => g.id === activePopover);
         if (!currentGroup) return null;
         const isLight = isLightChromeTheme();
@@ -2579,7 +2664,7 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
               </div>
             ))}
           </div>,
-          document.body
+          portalContainer
         );
       })()}
 
@@ -2590,21 +2675,21 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
             position: 'fixed',
             left: `${favoritesPosition.x}px`,
             top: `${favoritesPosition.y}px`,
-            backgroundColor: '#1e222d',
-            border: '1px solid #2a2e39',
+            backgroundColor: isLight ? '#ffffff' : '#1e222d',
+            border: isLight ? '1px solid #e0e3eb' : '1px solid #2a2e39',
             borderRadius: '6px',
-            boxShadow: '0 4px 16px rgba(0, 0, 0, 0.65)',
+            boxShadow: isLight ? '0 4px 16px rgba(19, 23, 34, 0.14)' : '0 4px 16px rgba(0, 0, 0, 0.65)',
             display: 'flex',
             alignItems: 'center',
-            padding: '3px 6px',
+            padding: '4px 8px',
             zIndex: 10000,
             userSelect: 'none',
             pointerEvents: 'auto',
-            color: '#d1d4dc',
+            color: isLight ? '#131722' : '#d1d4dc',
             fontFamily: "'Rubik', sans-serif",
             boxSizing: 'border-box',
-            gap: '4px',
-            height: '38px'
+            gap: '5px',
+            height: '44px'
           }}
           onClick={e => e.stopPropagation()}
         >
@@ -2618,21 +2703,21 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
               justifyContent: 'center',
               cursor: isDragging ? 'grabbing' : 'grab',
               padding: '4px 2px',
-              color: '#787b86',
+              color: isLight ? '#5d606b' : '#787b86',
               borderRadius: '4px',
               transition: 'color 0.12s'
             }}
-            onMouseEnter={e => e.currentTarget.style.color = '#d1d4dc'}
-            onMouseLeave={e => e.currentTarget.style.color = '#787b86'}
+            onMouseEnter={e => e.currentTarget.style.color = isLight ? '#131722' : '#d1d4dc'}
+            onMouseLeave={e => e.currentTarget.style.color = isLight ? '#5d606b' : '#787b86'}
           >
-            <GripVertical size={16} />
+            <GripVertical size={20} />
           </div>
 
           {/* Divider */}
-          <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 2px' }} />
+          <div style={{ width: '1px', height: '24px', backgroundColor: isLight ? '#e0e3eb' : '#2a2e39', margin: '0 2px' }} />
 
           {/* Favorite Items */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '3px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
             {Object.keys(favorites).filter(key => favorites[key]).map(toolKey => {
               const isActive = activeTool === toolKey;
               let label = toolKey;
@@ -2652,40 +2737,40 @@ export default function SideToolPanel({ isOpen: _isOpen, setIsOpen: _setIsOpen }
                   onClick={() => handleSelectTool(toolKey)}
                   title={label}
                   style={{
-                    background: isActive ? 'rgba(41, 98, 255, 0.18)' : 'transparent',
+                    background: isActive ? (isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.18)') : 'transparent',
                     border: isActive ? '1px solid rgba(41, 98, 255, 0.5)' : 'none',
                     borderRadius: '4px',
-                    color: isActive ? '#2979ff' : '#787b86',
+                    color: isActive ? '#2962ff' : (isLight ? '#131722' : '#d1d4dc'),
                     cursor: 'pointer',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    width: '28px',
-                    height: '28px',
+                    width: '32px',
+                    height: '32px',
                     padding: '4px',
                     boxSizing: 'border-box',
                     transition: 'all 0.12s ease'
                   }}
                   onMouseEnter={(e) => {
                     if (!isActive) {
-                      e.currentTarget.style.color = '#ffffff';
-                      e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.08)';
+                      e.currentTarget.style.color = isLight ? '#000000' : '#ffffff';
+                      e.currentTarget.style.backgroundColor = isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)';
                     }
                   }}
                   onMouseLeave={(e) => {
                     if (!isActive) {
-                      e.currentTarget.style.color = '#787b86';
+                      e.currentTarget.style.color = isLightChromeTheme() ? '#131722' : '#d1d4dc';
                       e.currentTarget.style.backgroundColor = 'transparent';
                     }
                   }}
                 >
-                  {renderToolSvgIcon(toolKey)}
+                  {renderToolSvgIcon(toolKey, 22)}
                 </button>
               );
             })}
             
             {Object.keys(favorites).filter(key => favorites[key]).length === 0 && (
-              <span style={{ fontSize: '11px', color: '#787b86', padding: '0 8px' }}>
+              <span style={{ fontSize: '11px', color: isLight ? '#5d606b' : '#787b86', padding: '0 8px' }}>
                 Star tools to add them here
               </span>
             )}

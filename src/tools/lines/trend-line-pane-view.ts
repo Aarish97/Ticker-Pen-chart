@@ -9,8 +9,8 @@ import type {
 
 import type { TrendLine } from './trend-line';
 import type { Point, Viewport } from '../../core/types';
-import { extendLineToViewport, midpoint, getLineAngleDegrees } from '../../core/geometry';
-import { applyStyle, drawLine, drawControlPoints, drawLabel, formatPrice } from '../../rendering/canvas-utils';
+import { extendLineToViewport } from '../../core/geometry';
+import { applyStyle, drawLine, drawControlPoints, drawTwoPointLineDecorations } from '../../rendering/canvas-utils';
 
 /**
  * Specialized pane view for TrendLine with label support
@@ -121,63 +121,6 @@ class TrendLinePaneRenderer implements IPrimitivePaneRenderer {
     pixelRatio: number
   ): void {
     const options = this._drawing.trendLineOptions;
-
-    if (!options.showAngle &&
-        !options.showPriceChange &&
-        !options.showPercentChange &&
-        !options.showBars) {
-      return;
-    }
-
-    // Calculate label parts
-    const labelParts: string[] = [];
-
-    if (options.showAngle) {
-      const angle = getLineAngleDegrees(start, end);
-      labelParts.push(`${angle.toFixed(1)}°`);
-    }
-
-    if (options.showPriceChange) {
-      const { absolute } = this._drawing.getPriceChange();
-      const sign = absolute >= 0 ? '+' : '';
-      labelParts.push(`${sign}${formatPrice(absolute)}`);
-    }
-
-    if (options.showPercentChange) {
-      const { percentage } = this._drawing.getPriceChange();
-      const sign = percentage >= 0 ? '+' : '';
-      labelParts.push(`${sign}${percentage.toFixed(2)}%`);
-    }
-
-    if (options.showBars) {
-      const bars = this._drawing.getBarCount();
-      labelParts.push(`${bars} ${bars === 1 ? 'bar' : 'bars'}`);
-    }
-
-    if (labelParts.length === 0) return;
-
-    // Position label at midpoint, above the line
-    const labelPosition = midpoint(start, end);
-    const offset = 20;
-
-    // Determine if line goes up or down to position label appropriately
-    const goesUp = end.y < start.y;
-    const labelY = goesUp ? labelPosition.y - offset : labelPosition.y + offset;
-
-    const text = labelParts.join(' | ');
-
-    drawLabel(
-      ctx,
-      text,
-      { x: labelPosition.x, y: labelY },
-      {
-        font: this._drawing.style.labelFont || "12px 'Rubik', sans-serif",
-        textColor: '#ffffff',
-        backgroundColor: '#1e222d',
-        padding: 4,
-        borderRadius: 3,
-      },
-      pixelRatio
-    );
+    drawTwoPointLineDecorations(ctx, start, end, this._drawing, { ...options, showDistance: false }, pixelRatio);
   }
 }

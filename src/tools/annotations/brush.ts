@@ -11,6 +11,7 @@ import { BrushPaneView } from './brush-pane-view';
 export interface BrushOptions extends DrawingOptions {
   brushSize?: number;
   smoothing?: number;
+  opacity?: number;
 }
 
 /**
@@ -35,13 +36,14 @@ export class Brush extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<BrushOptions> = {}
   ) {
-    const { brushSize, smoothing, ...baseOptions } = options;
+    const { brushSize, smoothing, opacity, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._brushOptions = {
       ...this._options,
       brushSize: brushSize ?? 3,
       smoothing: smoothing ?? 0.5,
+      opacity: opacity ?? (style as any).opacity ?? 1,
     };
   }
 

@@ -42,7 +42,6 @@ import { InsidePitchfork } from '../tools/pitchforks/inside-pitchfork';
 import { GannBox } from '../tools/gann/gann-box';
 import { GannFan } from '../tools/gann/gann-fan';
 import { GannSquare } from '../tools/gann/gann-square';
-import { GannSquareFixed } from '../tools/gann/gann-square-fixed';
 
 import { LongPosition } from '../tools/forecasting/long-position';
 import { ShortPosition } from '../tools/forecasting/short-position';
@@ -63,7 +62,6 @@ import { Pin } from '../tools/annotations/pin';
 import { Comment } from '../tools/annotations/comment';
 import { Signpost } from '../tools/annotations/signpost';
 import { Note } from '../tools/annotations/note';
-import { Callout } from '../tools/annotations/callout';
 
 import { Forecast } from '../tools/forecasting/forecast';
 import { BarsPattern } from '../tools/forecasting/bars-pattern';
@@ -75,6 +73,10 @@ import { Path } from '../tools/shapes/path';
 import { Polyline } from '../tools/shapes/polyline';
 import { Curve } from '../tools/shapes/curve';
 import { DoubleCurve } from '../tools/shapes/double-curve';
+
+import { HarmonicPattern, HeadAndShoulders } from '../tools/patterns';
+import { CycleTool } from '../tools/cycles';
+import { GhostFeed, AnchoredVwap, FixedRangeVolumeProfile, AnchoredVolumeProfile } from '../tools/forecasting';
 
 /**
  * Tool definition with factory function
@@ -358,13 +360,6 @@ const TOOL_DEFINITIONS: ToolRegistryEntry[] = [
     requiredAnchors: 2,
     factory: (id, anchors, style, options) => new GannSquare(id, anchors, style, options),
   },
-  {
-    type: 'gann-square-fixed',
-    name: 'Gann Square (Fixed)',
-    category: 'gann',
-    requiredAnchors: 1,
-    factory: (id, anchors, style, options) => new GannSquareFixed(id, anchors, style, options),
-  },
 
   // Forecasting Tools
   {
@@ -403,8 +398,8 @@ const TOOL_DEFINITIONS: ToolRegistryEntry[] = [
     factory: (id, anchors, style, options) => new DatePriceRange(id, anchors, style, options),
   },
   {
-    type: 'projection',
-    name: 'Projection',
+    type: 'sector',
+    name: 'Sector',
     category: 'forecasting',
     requiredAnchors: 3,
     factory: (id, anchors, style, options) => new Projection(id, anchors, style, options),
@@ -571,13 +566,6 @@ const TOOL_DEFINITIONS: ToolRegistryEntry[] = [
     factory: (id, anchors, style, options) => new Note(id, anchors, style, options),
   },
   {
-    type: 'callout',
-    name: 'Callout',
-    category: 'annotation',
-    requiredAnchors: 2,
-    factory: (id, anchors, style, options) => new Callout(id, anchors, style, options),
-  },
-  {
     type: 'forecast',
     name: 'Forecast',
     category: 'forecasting',
@@ -588,8 +576,103 @@ const TOOL_DEFINITIONS: ToolRegistryEntry[] = [
     type: 'bars-pattern',
     name: 'Bars Pattern',
     category: 'forecasting',
-    requiredAnchors: 3,
+    requiredAnchors: 2,
     factory: (id, anchors, style, options) => new BarsPattern(id, anchors, style, options),
+  },
+  {
+    type: 'ghost-feed',
+    name: 'Ghost Feed',
+    category: 'forecasting',
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new GhostFeed(id, anchors, style, options),
+  },
+  {
+    type: 'anchored-vwap',
+    name: 'Anchored VWAP',
+    category: 'forecasting',
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new AnchoredVwap(id, anchors, style, options),
+  },
+  {
+    type: 'fixed-range-volume-profile',
+    name: 'Fixed Range Volume Profile',
+    category: 'forecasting',
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new FixedRangeVolumeProfile(id, anchors, style, options),
+  },
+  {
+    type: 'anchored-volume-profile',
+    name: 'Anchored Volume Profile',
+    category: 'forecasting',
+    requiredAnchors: 1,
+    factory: (id, anchors, style, options) => new AnchoredVolumeProfile(id, anchors, style, options),
+  },
+
+  // Harmonic & Chart Patterns
+  {
+    type: 'xabcd-pattern',
+    name: 'XABCD Pattern',
+    category: 'forecasting',
+    requiredAnchors: 5,
+    factory: (id, anchors, style, options) => new HarmonicPattern('xabcd-pattern', id, anchors, style, options),
+  },
+  {
+    type: 'cypher-pattern',
+    name: 'Cypher Pattern',
+    category: 'forecasting',
+    requiredAnchors: 5,
+    factory: (id, anchors, style, options) => new HarmonicPattern('cypher-pattern', id, anchors, style, options),
+  },
+  {
+    type: 'abcd-pattern',
+    name: 'ABCD Pattern',
+    category: 'forecasting',
+    requiredAnchors: 4,
+    factory: (id, anchors, style, options) => new HarmonicPattern('abcd-pattern', id, anchors, style, options),
+  },
+  {
+    type: 'triangle-pattern',
+    name: 'Triangle Pattern',
+    category: 'forecasting',
+    requiredAnchors: 4,
+    factory: (id, anchors, style, options) => new HarmonicPattern('triangle-pattern', id, anchors, style, options),
+  },
+  {
+    type: 'three-drives-pattern',
+    name: 'Three Drives Pattern',
+    category: 'forecasting',
+    requiredAnchors: 7,
+    factory: (id, anchors, style, options) => new HarmonicPattern('three-drives-pattern', id, anchors, style, options),
+  },
+  {
+    type: 'head-and-shoulders',
+    name: 'Head and Shoulders',
+    category: 'forecasting',
+    requiredAnchors: 7,
+    factory: (id, anchors, style, options) => new HeadAndShoulders(id, anchors, style, options),
+  },
+
+  // Cycle Tools
+  {
+    type: 'cyclic-lines',
+    name: 'Cyclic Lines',
+    category: 'measurement',
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new CycleTool('cyclic-lines', id, anchors, style, options),
+  },
+  {
+    type: 'time-cycles',
+    name: 'Time Cycles',
+    category: 'measurement',
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new CycleTool('time-cycles', id, anchors, style, options),
+  },
+  {
+    type: 'sine-line',
+    name: 'Sine Line',
+    category: 'measurement',
+    requiredAnchors: 2,
+    factory: (id, anchors, style, options) => new CycleTool('sine-line', id, anchors, style, options),
   },
 ];
 
@@ -598,6 +681,9 @@ const TOOL_DEFINITIONS: ToolRegistryEntry[] = [
  */
 export class ToolRegistry {
   private static _instance: ToolRegistry;
+  private static readonly _typeAliases: Record<string, string> = {
+    projection: 'sector',
+  };
   private _tools: Map<string, ToolRegistryEntry> = new Map();
 
   private constructor() {
@@ -605,6 +691,10 @@ export class ToolRegistry {
     for (const tool of TOOL_DEFINITIONS) {
       this._tools.set(tool.type, tool);
     }
+  }
+
+  private _resolveType(type: string): string {
+    return ToolRegistry._typeAliases[type] || type;
   }
 
   static getInstance(): ToolRegistry {
@@ -625,7 +715,7 @@ export class ToolRegistry {
    * Get tool definition by type
    */
   get(type: string): ToolRegistryEntry | undefined {
-    return this._tools.get(type);
+    return this._tools.get(this._resolveType(type));
   }
 
   /**
@@ -663,7 +753,7 @@ export class ToolRegistry {
     style?: Partial<DrawingStyle>,
     options?: Partial<DrawingOptions>
   ): IDrawing | null {
-    const entry = this._tools.get(type);
+    const entry = this._tools.get(this._resolveType(type));
     if (!entry) return null;
     return entry.factory(id, anchors, style, options);
   }
@@ -672,7 +762,7 @@ export class ToolRegistry {
    * Check if a tool type is registered
    */
   has(type: string): boolean {
-    return this._tools.has(type);
+    return this._tools.has(this._resolveType(type));
   }
 }
 

@@ -109,6 +109,7 @@ export class RegressionTrend extends Drawing {
     startPrice: number;
     endPrice: number;
     stdDev: number;
+    pearsonR: number;
   } | null {
     if (this._regressionValues.length < 2) return null;
     const values = this._regressionValues;
@@ -117,16 +118,19 @@ export class RegressionTrend extends Drawing {
     const meanY = values.reduce((sum, value) => sum + value, 0) / count;
     let num = 0;
     let den = 0;
+    let denY = 0;
     for (let i = 0; i < count; i++) {
       const dx = i - meanX;
       const dy = values[i] - meanY;
       num += dx * dy;
       den += dx * dx;
+      denY += dy * dy;
     }
     const slope = den === 0 ? 0 : num / den;
     const intercept = meanY - slope * meanX;
     const startPrice = intercept;
     const endPrice = slope * (count - 1) + intercept;
+    const pearsonR = (den === 0 || denY === 0) ? 0 : Math.max(-1, Math.min(1, num / Math.sqrt(den * denY)));
     let sumSqRes = 0;
     for (let i = 0; i < count; i++) {
       const fitted = slope * i + intercept;
@@ -134,7 +138,7 @@ export class RegressionTrend extends Drawing {
       sumSqRes += res * res;
     }
     const stdDev = Math.sqrt(sumSqRes / count);
-    return { slope, intercept, startPrice, endPrice, stdDev: Math.max(0.0001, stdDev) };
+    return { slope, intercept, startPrice, endPrice, stdDev: Math.max(0.0001, stdDev), pearsonR };
   }
 
   /**

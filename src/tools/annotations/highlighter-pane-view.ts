@@ -46,6 +46,7 @@ class HighlighterPaneRenderer implements IPrimitivePaneRenderer {
     const options = this._drawing.highlighterOptions;
     const highlighterWidth = options.highlighterWidth ?? 20;
     const opacity = options.opacity ?? 0.4;
+    const smooth = typeof options.smoothing === 'number' ? options.smoothing : 0.5;
 
     // Get all points
     const points: Point[] = [];
@@ -67,22 +68,23 @@ class HighlighterPaneRenderer implements IPrimitivePaneRenderer {
     ctx.beginPath();
     ctx.moveTo(points[0].x * pixelRatio, points[0].y * pixelRatio);
 
-    // Use quadratic curves for smoother lines (like brush tool)
-    for (let i = 1; i < points.length - 1; i++) {
-      ctx.quadraticCurveTo(
-        points[i].x * pixelRatio,
-        points[i].y * pixelRatio,
-        ((points[i].x + points[i + 1].x) / 2) * pixelRatio,
-        ((points[i].y + points[i + 1].y) / 2) * pixelRatio
-      );
-    }
-
-    // Last point
-    if (points.length > 1) {
+    if (smooth > 0.05) {
+      for (let i = 1; i < points.length - 1; i++) {
+        ctx.quadraticCurveTo(
+          points[i].x * pixelRatio,
+          points[i].y * pixelRatio,
+          ((points[i].x + points[i + 1].x) / 2) * pixelRatio,
+          ((points[i].y + points[i + 1].y) / 2) * pixelRatio
+        );
+      }
       ctx.lineTo(
         points[points.length - 1].x * pixelRatio,
         points[points.length - 1].y * pixelRatio
       );
+    } else {
+      for (let i = 1; i < points.length; i++) {
+        ctx.lineTo(points[i].x * pixelRatio, points[i].y * pixelRatio);
+      }
     }
 
     ctx.stroke();

@@ -10,6 +10,9 @@ import { TrianglePaneView } from './triangle-pane-view';
  */
 export interface TriangleOptions extends DrawingOptions {
   filled?: boolean;
+  fillOpacity?: number;
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -33,12 +36,15 @@ export class Triangle extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<TriangleOptions> = {}
   ) {
-    const { filled, ...baseOptions } = options;
+    const { filled, fillOpacity, showLabel, labelText, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._triangleOptions = {
       ...this._options,
       filled: filled ?? true,
+      fillOpacity: fillOpacity ?? 0.2,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

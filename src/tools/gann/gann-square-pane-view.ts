@@ -4,6 +4,7 @@ import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'f
 import { type GannSquare, GANN_SQUARE_DIVISIONS } from './gann-square';
 import type { Point } from '../../core/types';
 import { applyStyle, drawLine, drawRect, drawControlPoints } from '../../rendering/canvas-utils';
+import { resolveColorWithOpacity } from '../patterns/harmonic-pattern-pane-view';
 
 export class GannSquarePaneView implements IPrimitivePaneView {
   private _renderer: GannSquarePaneRenderer;
@@ -55,8 +56,11 @@ class GannSquarePaneRenderer implements IPrimitivePaneRenderer {
     applyStyle(ctx, this._drawing.style, pixelRatio);
 
     // Draw fill if enabled
-    if (options.filled && this._drawing.style.fillColor) {
-      ctx.fillStyle = this._drawing.style.fillColor;
+    if (options.filled) {
+      const baseFill = this._drawing.style.fillColor && this._drawing.style.fillColor !== 'transparent'
+        ? this._drawing.style.fillColor
+        : (this._drawing.style.lineColor || '#2962FF');
+      ctx.fillStyle = resolveColorWithOpacity(baseFill, this._drawing.style.lineColor || '#2962FF', options.fillOpacity ?? 0.2);
       ctx.fillRect(
         (center.x - radius) * pixelRatio,
         (center.y - radius) * pixelRatio,

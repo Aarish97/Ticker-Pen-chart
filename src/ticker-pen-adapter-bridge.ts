@@ -1,7 +1,10 @@
 import { registerFigure, type OverlayTemplate, type OverlayCreateFiguresCallbackParams } from 'tickerpen';
 import { TOOL_DEFINITIONS } from './registry/tool-registry';
-import { setGlobalActiveDragAnchor, getGlobalActiveDragAnchor, setGlobalDrawingPlacedCount } from './rendering/canvas-utils';
+import { captureBarsPatternFromContext, computeGhostFeedAutoDefaults, computeVolumeProfileForSlice } from './tools/forecasting';
+import { isPeriodVisible } from './tools/forecasting/anchored-vwap-pane-view';
+import { setGlobalActiveDragAnchor, getGlobalActiveDragAnchor, setGlobalDrawingPlacedCount, drawCrispPillLabel, resolveLabelBadgeStyle } from './rendering/canvas-utils';
 import { timestampToDataIndex } from './utils/drawingIndexedDB';
+import { ensureMountedInPortalHost, getPortalContainer } from './utils/fullscreenPortal';
 
 const positionDragSnapshots = new Map<string, any[]>();
 const positionDragStartMouse = new Map<string, { x: number; y: number }>();
@@ -10,9 +13,118 @@ const regressionDragIndices = new Map<string, number>();
 const regressionMoveSnapshots = new Map<string, any[]>();
 const regressionEditingStates = new Map<string, boolean>();
 
+function syncFrvpBoundsPoints(overlay: any, xAxis: any, normalizeOrder: boolean): void {
+  if (!overlay?.points || overlay.points.length < 2) return;
+  const chart =
+    (window as any).__active_chart_instance__ ||
+    (globalThis as any).__active_chart_instance__;
+  const dataList = chart && typeof chart.getDataList === 'function' ? chart.getDataList() : [];
+  if (!Array.isArray(dataList) || dataList.length === 0) return;
+
+  const rawIndices = overlay.points.slice(0, 2).map((pt: any) => {
+    if (pt?.dataIndex !== undefined && Number.isFinite(Number(pt.dataIndex))) {
+      return Math.round(Number(pt.dataIndex));
+    }
+    if (pt?.timestamp !== undefined) {
+      const found = dataList.findIndex((d: any) => d.timestamp === pt.timestamp);
+      if (found >= 0) return found;
+    }
+    if (xAxis && pt?.timestamp !== undefined) {
+      const px = dataIndexToPixelX(Number(pt.timestamp), xAxis);
+      const raw = pixelXToDataIndexAndTimestamp(px, xAxis).dataIndex;
+      if (Number.isFinite(raw)) return Math.round(raw);
+    }
+    return 0;
+  });
+
+  const idx0 = rawIndices[0];
+  const idx1 = rawIndices[1];
+  const startBar = Math.max(0, Math.min(dataList.length - 1, Math.min(idx0, idx1)));
+  const endBar = Math.max(0, Math.min(dataList.length - 1, Math.max(idx0, idx1)));
+
+  let minLow = Number.POSITIVE_INFINITY;
+  let maxHigh = Number.NEGATIVE_INFINITY;
+  for (let i = startBar; i <= endBar; i++) {
+    const lo = Number(dataList[i]?.low);
+    const hi = Number(dataList[i]?.high);
+    if (Number.isFinite(lo) && lo < minLow) minLow = lo;
+    if (Number.isFinite(hi) && hi > maxHigh) maxHigh = hi;
+  }
+  if (!Number.isFinite(minLow) || !Number.isFinite(maxHigh)) return;
+
+  const leftIdx = normalizeOrder ? Math.min(idx0, idx1) : idx0;
+  const rightIdx = normalizeOrder ? Math.max(idx0, idx1) : idx1;
+  const resolvePt = (idx: number, fallbackPt: any) => {
+    const clamped = Math.max(0, Math.min(dataList.length - 1, Math.round(idx)));
+    if (dataList[clamped]?.timestamp !== undefined) {
+      return { dataIndex: Math.round(idx), timestamp: dataList[clamped].timestamp };
+    }
+    if (xAxis) {
+      const info = pixelXToDataIndexAndTimestamp(dataIndexToPixelX(idx, xAxis), xAxis);
+      return { dataIndex: Math.round(idx), timestamp: info.timestamp };
+    }
+    return { dataIndex: Math.round(idx), timestamp: fallbackPt?.timestamp };
+  };
+
+  const pt0Meta = resolvePt(leftIdx, overlay.points[0]);
+  const pt1Meta = resolvePt(rightIdx, overlay.points[1]);
+
+  overlay.points[0] = {
+    ...overlay.points[0],
+    dataIndex: pt0Meta.dataIndex,
+    timestamp: pt0Meta.timestamp ?? overlay.points[0].timestamp,
+    value: maxHigh,
+  };
+  overlay.points[1] = {
+    ...overlay.points[1],
+    dataIndex: pt1Meta.dataIndex,
+    timestamp: pt1Meta.timestamp ?? overlay.points[1].timestamp,
+    value: minLow,
+  };
+}
+
+function syncAvpAnchorToPoc(overlay: any, xAxis: any): void {
+  if (!overlay?.points || overlay.points.length < 1) return;
+  const chart =
+    (window as any).__active_chart_instance__ ||
+    (globalThis as any).__active_chart_instance__;
+  const dataList = chart && typeof chart.getDataList === 'function' ? chart.getDataList() : [];
+  if (!Array.isArray(dataList) || dataList.length === 0) return;
+
+  const pt0 = overlay.points[0];
+  let rawIdx = 0;
+  if (pt0?.dataIndex !== undefined && Number.isFinite(Number(pt0.dataIndex))) {
+    rawIdx = Math.round(Number(pt0.dataIndex));
+  } else if (pt0?.timestamp !== undefined) {
+    const found = dataList.findIndex((d: any) => d.timestamp === pt0.timestamp);
+    if (found >= 0) rawIdx = found;
+  } else if (xAxis && pt0?.timestamp !== undefined) {
+    const px = dataIndexToPixelX(Number(pt0.timestamp), xAxis);
+    const info = pixelXToDataIndexAndTimestamp(px, xAxis);
+    if (Number.isFinite(info.dataIndex)) rawIdx = Math.round(info.dataIndex);
+  }
+
+  const startBar = Math.max(0, Math.min(dataList.length - 1, rawIdx));
+  const ext = overlay.extendData || {};
+  const profile = computeVolumeProfileForSlice(dataList, startBar, dataList.length - 1, {
+    rowsLayout: ext.rowsLayout,
+    rowCount: ext.rowCount ?? 24,
+    tickSize: ext.tickSize,
+    valueAreaPercent: ext.valueAreaPercent ?? 70,
+  });
+  if (!profile || !Number.isFinite(profile.pocPrice)) return;
+
+  overlay.points[0] = {
+    ...pt0,
+    dataIndex: startBar,
+    timestamp: dataList[startBar]?.timestamp ?? pt0.timestamp,
+    value: profile.pocPrice,
+  };
+}
+
 /**
  * Convert a dataIndex to pixel X, supporting future indices beyond the last candle.
- * KLineCharts' xAxis.convertToPixel clamps to the last candle, so for indices
+ * TickerPen's xAxis.convertToPixel clamps to the last candle, so for indices
  * past the data list we extrapolate using barSpace.
  */
 export function dataIndexToPixelX(dataIndex: number, xAxis: any): number {
@@ -535,6 +647,37 @@ function applyZoomViewport(
 }
 
 let lastProcessedTime = 0;
+
+function trimTrailingDuplicatePoints(overlay: any): void {
+  const pts = overlay?.points;
+  if (!Array.isArray(pts) || pts.length < 3) return;
+  const axes = overlayAxesMap.get(overlay.id);
+  const xAxis = axes?.xAxis;
+  const yAxis = axes?.yAxis;
+  while (pts.length >= 3) {
+    const pLast = pts[pts.length - 1];
+    const pPrev = pts[pts.length - 2];
+    if (!pLast || !pPrev) break;
+    let closeInPixels = false;
+    if (xAxis && yAxis) {
+      const x1 = dataIndexToPixelX(Number(pPrev.dataIndex ?? 0), xAxis);
+      const x2 = dataIndexToPixelX(Number(pLast.dataIndex ?? 0), xAxis);
+      const y1 = yAxis.convertToPixel(Number(pPrev.value ?? 0));
+      const y2 = yAxis.convertToPixel(Number(pLast.value ?? 0));
+      if (Number.isFinite(x1) && Number.isFinite(x2) && Number.isFinite(y1) && Number.isFinite(y2)) {
+        closeInPixels = Math.hypot(x2 - x1, y2 - y1) <= 14;
+      }
+    }
+    const dIdx = Math.abs(Number(pLast.dataIndex ?? 0) - Number(pPrev.dataIndex ?? 0));
+    const dVal = Math.abs(Number(pLast.value ?? 0) - Number(pPrev.value ?? 0));
+    const closeInData = dIdx < 0.75 && dVal < (Math.abs(Number(pPrev.value)) * 0.015 || 1);
+    if (closeInPixels || closeInData) {
+      pts.pop();
+    } else {
+      break;
+    }
+  }
+}
 
 export function performZoomInBox(overlay: any): void {
   try {
@@ -1168,22 +1311,24 @@ function getOverlayShadeColor(_overlay: any): string {
   return 'rgba(41, 98, 255, 0.2)';
 }
 
-export function dispatchOverlaySettings(overlay: any) {
+export function dispatchOverlaySettings(overlay: any, options?: { openGhostFeedSettings?: boolean; openToolSettings?: boolean }) {
   if (!overlay) return;
   const name = overlay.name || '';
-  if (name === 'text-box' || name === 'text-annotation' || name === 'simpleAnnotation') {
+  if (name === 'text-box' || name === 'text-annotation' || name === 'simpleAnnotation' || name === 'note') {
+    const isNote = name === 'note';
     window.dispatchEvent(new CustomEvent('open-text-settings', {
       detail: {
         overlayId: overlay.id,
         overlayName: overlay.name,
-        text: overlay.extendData?.text ?? 'Text',
-        fontSize: overlay.extendData?.fontSize ?? 14,
+        text: overlay.extendData?.text ?? (isNote ? 'Note' : 'Text'),
+        fontSize: overlay.extendData?.fontSize ?? (isNote ? 11 : 14),
         fontWeight: overlay.extendData?.fontWeight ?? 'normal',
         fontStyle: overlay.extendData?.fontStyle ?? 'normal',
         underline: overlay.extendData?.underline ?? false,
-        backgroundColor: overlay.extendData?.backgroundColor ?? 'transparent',
+        backgroundColor: overlay.extendData?.backgroundColor ?? (isNote ? '#FFEB3B' : 'transparent'),
         borderColor: overlay.extendData?.borderColor ?? (overlay.name === 'text-box' ? '#787b86' : 'transparent'),
-        textColor: overlay.extendData?.textColor ?? '#ffffff'
+        textColor: overlay.extendData?.textColor ?? (isNote ? '#000000' : '#ffffff'),
+        locked: overlay.lock ?? overlay.extendData?.locked ?? false
       }
     }));
   } else if (name === 'pin' || name === 'flag-mark' || name === 'flag') {
@@ -1412,6 +1557,15 @@ export function dispatchOverlaySettings(overlay: any) {
     name === 'regression-trend' || name === 'regressionTrend' ||
     name === 'flat-top-bottom' || name === 'flatTopBottom' ||
     name === 'disjoint-channel' || name === 'disjointChannel' ||
+    // Gann Tools
+    name === 'gann-box' || name === 'gannBox' || name === 'box' ||
+    name === 'gann-fan' || name === 'gannFan' || name === 'fan' ||
+    name === 'gann-square' || name === 'gannSquare' || name === 'square' ||
+    // Forecasting & Measurers
+    name === 'price-range' || name === 'priceRange' ||
+    name === 'date-range' || name === 'dateRange' ||
+    name === 'date-price-range' || name === 'datePriceRange' ||
+    name === 'forecast' ||
     // Shapes
     name === 'rectangle' || name === 'rotated-rectangle' || name === 'rotatedRectangle' ||
     name === 'circle' || name === 'triangle' || name === 'ellipse' || name === 'arc' ||
@@ -1420,7 +1574,20 @@ export function dispatchOverlaySettings(overlay: any) {
     name === 'brush' || name === 'highlighter' ||
     // Arrow Markers
     name === 'arrow-mark-up' || name === 'arrowMarkUp' ||
-    name === 'arrow-mark-down' || name === 'arrowMarkDown'
+    name === 'arrow-mark-down' || name === 'arrowMarkDown' ||
+    // Patterns, Cycles & Anchored VWAP
+    name === 'xabcd-pattern' || name === 'xabcdPattern' ||
+    name === 'cypher-pattern' || name === 'cypherPattern' ||
+    name === 'abcd-pattern' || name === 'abcdPattern' ||
+    name === 'triangle-pattern' || name === 'trianglePattern' ||
+    name === 'three-drives-pattern' || name === 'threeDrivesPattern' ||
+    name === 'head-and-shoulders' || name === 'headAndShoulders' ||
+    name === 'cyclic-lines' || name === 'cyclicLines' ||
+    name === 'time-cycles' || name === 'timeCycles' ||
+    name === 'sine-line' || name === 'sineLine' ||
+    name === 'anchored-vwap' || name === 'anchoredVwap' ||
+    name === 'sector' || name === 'projection' ||
+    name === 'bars-pattern' || name === 'barsPattern'
   ) {
     window.dispatchEvent(new CustomEvent('close-text-settings', { detail: {} }));
     window.dispatchEvent(new CustomEvent('close-fib-settings', { detail: {} }));
@@ -1431,16 +1598,28 @@ export function dispatchOverlaySettings(overlay: any) {
 
     const screenX = 64;
     const screenY = 140;
+    const lowerName = name.toLowerCase();
 
-    const isBrush = name === 'brush' || name === 'highlighter';
-    const isChannel = name.includes('channel') || name.includes('regression') || name.includes('flat-top');
-    const isShape = name.includes('rect') || name.includes('circle') || name.includes('triangle') || name.includes('ellipse') || name.includes('arc') || name.includes('path') || name.includes('polyline') || name.includes('curve');
+    const isBrush = lowerName === 'brush' || lowerName === 'highlighter';
+    const isChannel = lowerName.includes('channel') || lowerName.includes('regression') || lowerName.includes('flat-top') || lowerName.includes('flattop') || lowerName === 'parallelstraightline';
+    const isGannFillable = lowerName === 'gann-box' || lowerName === 'gannbox' || lowerName === 'box' || lowerName === 'gann-square' || lowerName === 'gannsquare' || lowerName === 'square';
+    const isRangeForecast = lowerName === 'price-range' || lowerName === 'pricerange' || lowerName === 'date-range' || lowerName === 'daterange' || lowerName === 'date-price-range' || lowerName === 'datepricerange' || lowerName === 'forecast';
+    const isShape = lowerName.includes('rect') || lowerName.includes('circle') || lowerName.includes('triangle') || lowerName.includes('ellipse') || lowerName.includes('arc') || lowerName.includes('path') || lowerName.includes('polyline') || lowerName.includes('curve') || lowerName.includes('pattern') || lowerName === 'head-and-shoulders' || lowerName === 'headandshoulders' || lowerName === 'time-cycles' || lowerName === 'timecycles' || lowerName === 'sector' || lowerName === 'projection' || isGannFillable || isRangeForecast;
     const category = isBrush ? 'brush' : isChannel ? 'channel' : isShape ? 'shape' : 'line';
 
+    const isAutoDirectional = lowerName === 'date-price-range' || lowerName === 'datepricerange' || lowerName === 'forecast';
     const defaultColor = (name === 'arrow-mark-up' || name === 'arrowMarkUp')
       ? '#089981'
       : (name === 'arrow-mark-down' || name === 'arrowMarkDown')
       ? '#f23645'
+      : (name === 'abcd-pattern' || name === 'abcdPattern')
+      ? '#ab47bc'
+      : (name === 'triangle-pattern' || name === 'trianglePattern')
+      ? '#ff9800'
+      : (name === 'three-drives-pattern' || name === 'threeDrivesPattern')
+      ? '#26a69a'
+      : isAutoDirectional
+      ? 'auto'
       : '#2962ff';
 
     const isShapeOrChannel = category === 'shape' || category === 'channel';
@@ -1461,7 +1640,7 @@ export function dispatchOverlaySettings(overlay: any) {
       rawColor = styleColor !== undefined ? styleColor : defaultColor;
     }
 
-    const isLineNone = isColorTransparent(rawColor) || overlay.extendData?.lineOpacity === 0;
+    const isLineNone = rawColor !== 'auto' && (isColorTransparent(rawColor) || overlay.extendData?.lineOpacity === 0);
 
     const widthCandidates = [
       overlay.extendData?.lineWidth,
@@ -1501,13 +1680,16 @@ export function dispatchOverlaySettings(overlay: any) {
       ].find(f => f && !isColorTransparent(f));
       rawFill = styleFill !== undefined
         ? styleFill
+        : isAutoDirectional
+        ? 'auto'
         : (category === 'channel' ? 'rgba(41, 98, 255, 0.15)' : category === 'shape' ? 'rgba(41, 98, 255, 0.2)' : 'transparent');
     }
 
-    const isFillNone = !isShapeOrChannel || isColorTransparent(rawFill) || overlay.extendData?.filled === false || overlay.extendData?.fillOpacity === 0;
-    const fillOpacity = isFillNone ? 0 : (overlay.extendData?.fillOpacity ?? 0.2);
+    const defaultFillOp = lowerName === 'forecast' ? 0.1 : (lowerName === 'date-price-range' || lowerName === 'datepricerange' ? 0.22 : (lowerName === 'date-range' || lowerName === 'daterange' ? 0.18 : 0.2));
+    const isFillNone = !isShapeOrChannel || (rawFill !== 'auto' && isColorTransparent(rawFill)) || overlay.extendData?.filled === false || overlay.extendData?.fillOpacity === 0;
+    const fillOpacity = isFillNone ? 0 : (overlay.extendData?.fillOpacity ?? defaultFillOp);
 
-    const isRegression = name === 'regression-trend' || name === 'regressionTrend';
+    const isRegression = lowerName === 'regression-trend' || lowerName === 'regressiontrend';
     const upFillColor = overlay.extendData?.upFillColor ?? overlay.extendData?.upperFillColor ?? overlay.extendData?.fillColor ?? 'rgba(0, 150, 136, 0.18)';
     const downFillColor = overlay.extendData?.downFillColor ?? overlay.extendData?.lowerFillColor ?? overlay.extendData?.fillColor2 ?? 'rgba(239, 83, 80, 0.16)';
 
@@ -1525,6 +1707,13 @@ export function dispatchOverlaySettings(overlay: any) {
         filled: !isFillNone && (overlay.extendData?.filled ?? isShapeOrChannel),
         upFillColor: isRegression ? upFillColor : undefined,
         downFillColor: isRegression ? downFillColor : undefined,
+        patternShowLabels: overlay.extendData?.showLabels ?? true,
+        patternShowRatios: overlay.extendData?.showRatios ?? true,
+        patternLabelColor: overlay.extendData?.labelColor ?? '#ffffff',
+        patternFontSize: overlay.extendData?.fontSize ?? 11,
+        patternBold: overlay.extendData?.bold ?? true,
+        patternItalic: overlay.extendData?.italic ?? false,
+        openToolSettings: Boolean(options?.openToolSettings),
         locked: overlay.lock ?? overlay.extendData?.locked ?? false,
         points: overlay.points || [],
         screenX,
@@ -1532,17 +1721,6 @@ export function dispatchOverlaySettings(overlay: any) {
       }
     }));
   } else if (
-    // Gann Tools
-    name === 'gann-box' || name === 'gannBox' || name === 'box' ||
-    name === 'gann-fan' || name === 'gannFan' || name === 'fan' ||
-    name === 'gann-square' || name === 'gannSquare' || name === 'square' ||
-    // Forecasting & Measurers (except measure tool)
-    name === 'price-range' || name === 'priceRange' ||
-    name === 'date-range' || name === 'dateRange' ||
-    name === 'date-price-range' || name === 'datePriceRange' ||
-    name === 'forecast' ||
-    name === 'bars-pattern' || name === 'barsPattern' ||
-    name === 'projection' ||
     // Annotations
     name === 'anchored-text' || name === 'anchoredText' ||
     name === 'price-note' || name === 'priceNote' ||
@@ -1577,6 +1755,127 @@ export function dispatchOverlaySettings(overlay: any) {
         points: overlay.points || [],
         screenX,
         screenY
+      }
+    }));
+  } else if (name === 'ghost-feed' || name === 'ghostFeed') {
+    window.dispatchEvent(new CustomEvent('close-text-settings', { detail: {} }));
+    window.dispatchEvent(new CustomEvent('close-fib-settings', { detail: {} }));
+    window.dispatchEvent(new CustomEvent('close-position-settings', { detail: {} }));
+    window.dispatchEvent(new CustomEvent('close-pin-flag-settings', { detail: {} }));
+    window.dispatchEvent(new CustomEvent('close-table-toolbar', { detail: {} }));
+    window.dispatchEvent(new CustomEvent('close-elliott-toolbar', { detail: {} }));
+
+    const activeChart = (window as any).__active_chart_instance__ || (globalThis as any).__active_chart_instance__;
+    const dataList = activeChart && typeof activeChart.getDataList === 'function' ? activeChart.getDataList() : [];
+    const p0Price = Number(overlay.points?.[0]?.value ?? dataList[dataList.length - 1]?.close ?? 100);
+    const p1Price = Number(overlay.points?.[1]?.value ?? p0Price);
+    const autoDefaults = computeGhostFeedAutoDefaults(dataList, p0Price, p1Price, overlay.extendData?.tickSize);
+
+    window.dispatchEvent(new CustomEvent('open-drawing-toolbar', {
+      detail: {
+        overlayId: overlay.id,
+        overlayName: overlay.name,
+        category: 'ghost-feed',
+        lineColor: overlay.extendData?.lineColor ?? '#2962FF',
+        lineWidth: 1,
+        lineStyle: 'solid',
+        lineOpacity: 1,
+        fillColor: 'transparent',
+        fillOpacity: 0,
+        filled: false,
+        ghostAvgHl: overlay.extendData?.avgHl,
+        ghostVariance: overlay.extendData?.variance,
+        ghostAutoAvgHl: autoDefaults.avgHlTicks,
+        ghostAutoVariance: autoDefaults.varianceTicks,
+        ghostTickSize: overlay.extendData?.tickSize ?? autoDefaults.tickSize,
+        ghostUpColor: overlay.extendData?.upColor ?? '#089981',
+        ghostDownColor: overlay.extendData?.downColor ?? '#f23645',
+        ghostShowWicks: overlay.extendData?.showWicks ?? true,
+        ghostShowBorders: overlay.extendData?.showBorders ?? true,
+        ghostTransparency: overlay.extendData?.transparency ?? 55,
+        ghostShowGuideLine: overlay.extendData?.showGuideLine ?? true,
+        openGhostFeedSettings: Boolean(options?.openGhostFeedSettings),
+        locked: overlay.lock ?? overlay.extendData?.locked ?? false,
+        points: overlay.points || [],
+        screenX: 64,
+        screenY: 140
+      }
+    }));
+  } else if (
+    name === 'fixed-range-volume-profile' || name === 'fixedRangeVolumeProfile' ||
+    name === 'anchored-volume-profile' || name === 'anchoredVolumeProfile'
+  ) {
+    window.dispatchEvent(new CustomEvent('close-text-settings', { detail: {} }));
+    window.dispatchEvent(new CustomEvent('close-fib-settings', { detail: {} }));
+    window.dispatchEvent(new CustomEvent('close-position-settings', { detail: {} }));
+    window.dispatchEvent(new CustomEvent('close-pin-flag-settings', { detail: {} }));
+    window.dispatchEvent(new CustomEvent('close-table-toolbar', { detail: {} }));
+    window.dispatchEvent(new CustomEvent('close-elliott-toolbar', { detail: {} }));
+
+    const isAnchoredProfile = name === 'anchored-volume-profile' || name === 'anchoredVolumeProfile';
+    const ext = overlay.extendData || {};
+    window.dispatchEvent(new CustomEvent('open-drawing-toolbar', {
+      detail: {
+        overlayId: overlay.id,
+        overlayName: overlay.name,
+        category: 'volume-profile',
+        lineColor: ext.lineColor ?? '#2962FF',
+        lineWidth: 1,
+        lineStyle: 'solid',
+        lineOpacity: 1,
+        fillColor: 'transparent',
+        fillOpacity: 0,
+        filled: false,
+        vpPlacement: ext.placement ?? (isAnchoredProfile ? 'right' : 'left'),
+        vpVolumeMode: ext.volumeMode ?? 'up-down',
+        vpRowsLayout: ext.rowsLayout ?? 'number-of-rows',
+        vpRowCount: ext.rowCount ?? 24,
+        vpValueAreaPercent: ext.valueAreaPercent ?? 70,
+        vpWidthPercent: ext.widthPercent ?? (isAnchoredProfile ? 45 : 30),
+        vpShowProfile: ext.showVolumeProfile ?? true,
+        vpShowValues: ext.showValues ?? false,
+        vpValuesColor: ext.valuesColor ?? '#787b86',
+        vpUpVolumeColor: ext.upVolumeColor ?? 'rgba(8, 153, 129, 0.5)',
+        vpDownVolumeColor: ext.downVolumeColor ?? 'rgba(218, 52, 102, 0.5)',
+        vpVaUpColor: ext.vaUpColor ?? 'rgba(26, 178, 172, 0.86)',
+        vpVaDownColor: ext.vaDownColor ?? 'rgba(218, 52, 102, 0.86)',
+        vpShowVah: ext.showVah ?? ext.showVahVal ?? false,
+        vpVahColor: ext.vahColor ?? '#787b86',
+        vpVahStyle: ext.vahStyle ?? 'solid',
+        vpVahOpacity: ext.vahOpacity ?? 1,
+        vpShowVal: ext.showVal ?? ext.showVahVal ?? false,
+        vpValColor: ext.valColor ?? '#787b86',
+        vpValStyle: ext.valStyle ?? 'solid',
+        vpValOpacity: ext.valOpacity ?? 1,
+        vpShowPoc: ext.showPoc ?? true,
+        vpPocColor: ext.pocColor ?? '#e0e3eb',
+        vpPocStyle: ext.pocStyle ?? 'solid',
+        vpPocOpacity: ext.pocOpacity ?? 1,
+        vpShowDevelopingPoc: ext.showDevelopingPoc ?? false,
+        vpDevelopingPocColor: ext.developingPocColor ?? '#787b86',
+        vpDevelopingPocStyle: ext.developingPocStyle ?? 'solid',
+        vpDevelopingPocOpacity: ext.developingPocOpacity ?? 1,
+        vpShowDevelopingVa: ext.showDevelopingVa ?? false,
+        vpDevelopingVaColor: ext.developingVaColor ?? '#089981',
+        vpDevelopingVaStyle: ext.developingVaStyle ?? 'solid',
+        vpDevelopingVaOpacity: ext.developingVaOpacity ?? 1,
+        vpHistogramBoxColor: ext.histogramBoxColor ?? (isAnchoredProfile ? 'rgba(26, 178, 172, 0.065)' : 'rgba(33, 150, 243, 0.08)'),
+        vpExtendRight: ext.extendRight ?? isAnchoredProfile,
+        vpExtendPocRight: ext.extendPocRight ?? isAnchoredProfile,
+        vpExtendVaRight: ext.extendVaRight ?? false,
+        vpVisibility: ext.visibility ?? {
+          seconds: true,
+          minutes: true,
+          hours: true,
+          days: true,
+          weeks: true,
+          months: true,
+        },
+        openToolSettings: Boolean(options?.openToolSettings),
+        locked: overlay.lock ?? ext.locked ?? false,
+        points: overlay.points || [],
+        screenX: 64,
+        screenY: 140
       }
     }));
   }
@@ -1703,7 +2002,7 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
   const showDateOnScale = singlePointXAxisLabel || isMultiPoint || def.type === 'long-position' || def.type === 'short-position';
   return {
     name: def.type, // matches the tool key like 'trend-line', 'fib-retracement'
-    totalStep: (def.type === 'polyline' || def.type === 'path') ? 999 : (isFreehand ? 1 : (def.requiredAnchors + 1)),
+    totalStep: (def.type === 'polyline' || def.type === 'path' || def.type === 'ghost-feed') ? 999 : (isFreehand ? 1 : (def.requiredAnchors + 1)),
     // Use native point hit targets for regression endpoints. The visible
     // handles remain custom-rendered, but native points report drag events
     // reliably instead of starting a whole-overlay move.
@@ -1847,7 +2146,7 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
       try {
         if (event && event.overlay) {
           const name = event.overlay.name || '';
-          if (name === 'text-box' || name === 'text-annotation' || name === 'simpleAnnotation') {
+          if (name === 'text-box' || name === 'text-annotation' || name === 'simpleAnnotation' || name === 'note') {
             window.dispatchEvent(new CustomEvent('close-text-settings', {
               detail: { overlayId: event.overlay.id }
             }));
@@ -1904,7 +2203,7 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
       try {
         if (event && event.overlay) {
           const name = event.overlay.name || '';
-          if (name === 'text-box' || name === 'text-annotation' || name === 'simpleAnnotation') {
+          if (name === 'text-box' || name === 'text-annotation' || name === 'simpleAnnotation' || name === 'note') {
             window.dispatchEvent(new CustomEvent('close-text-settings', {
               detail: { overlayId: event.overlay.id }
             }));
@@ -1985,6 +2284,9 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
                             overlay.name === 'horizontal-ray' ||
                             overlay.name === 'cross-line';
       const { isSelected, isDrawing } = getOverlayState(overlay);
+      if (!isDrawing && !isPeriodVisible(overlay.extendData?.visibility)) {
+        return [];
+      }
       if (!isAlwaysShowY && !isSelected && !isDrawing) {
         return [];
       }
@@ -2153,6 +2455,9 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
       }
 
       if (isHorizontalLine || isHorizontalRay || isCrossLine) {
+        if (overlay.extendData?.showPrice === false) {
+          return [];
+        }
         const labelHeight = 18;
         const figures = coordinates
           .flatMap((coordinate: any, index: number) => {
@@ -2306,7 +2611,19 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
 
       const isAlwaysShowX = isSpecialColorTool;
       const { isSelected, isDrawing } = getOverlayState(overlay);
+      if (!isDrawing && !isPeriodVisible(overlay.extendData?.visibility)) {
+        return [];
+      }
       if (!isAlwaysShowX && !isSelected && !isDrawing) {
+        return [];
+      }
+      const isTimeToggleTool =
+        def.type === 'vertical-line' ||
+        def.type === 'cross-line' ||
+        overlay.name === 'vertical-line' ||
+        overlay.name === 'verticalStraightLine' ||
+        overlay.name === 'cross-line';
+      if (isTimeToggleTool && overlay.extendData?.showTime === false) {
         return [];
       }
       const figures: any[] = [];
@@ -2832,11 +3149,113 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
 
           event.overlay.forceComplete();
         }
+      } else if (def.type === 'ghost-feed' && event.overlay) {
+        trimTrailingDuplicatePoints(event.overlay);
+        (event.overlay as any).__justCompletedAt = Date.now();
       } else if (def.type === 'regression-trend') {
         (event.overlay as any).__regressionCompleted = true;
         (event.overlay as any).__regressionEditing = false;
         regressionEditingStates.delete(event.overlay.id);
         regressionMoveSnapshots.delete(event.overlay.id);
+      } else if (def.type === 'bars-pattern' && event.overlay?.points?.length >= 2) {
+        if (!event.overlay.extendData?.__capturedPattern) {
+          const chart = (globalThis as any).__active_chart_instance__;
+          const dataList = chart && typeof chart.getDataList === 'function' ? chart.getDataList() : [];
+          const axes = overlayAxesMap.get(event.overlay.id);
+          const xAxis = axes?.xAxis;
+          const indices = event.overlay.points.map((pt: any) => {
+            if (pt?.dataIndex !== undefined && Number.isFinite(Number(pt.dataIndex))) {
+              return Number(pt.dataIndex);
+            }
+            if (pt?.timestamp !== undefined && Array.isArray(dataList)) {
+              const found = dataList.findIndex((d: any) => d.timestamp === pt.timestamp);
+              if (found >= 0) return found;
+            }
+            if (xAxis && pt?.timestamp !== undefined) {
+              const px = dataIndexToPixelX(Number(pt.timestamp), xAxis);
+              const raw = pixelXToDataIndexAndTimestamp(px, xAxis).dataIndex;
+              if (Number.isFinite(raw)) return raw;
+            }
+            return 0;
+          });
+          const captured = captureBarsPatternFromContext(dataList, event.overlay.points, indices);
+          if (captured) {
+            const startIdx = Math.min(indices[0], indices[1]);
+            const endIdx = Math.max(indices[0], indices[1]);
+            const resolvedLeftPt = xAxis
+              ? pixelXToDataIndexAndTimestamp(dataIndexToPixelX(startIdx, xAxis), xAxis)
+              : { dataIndex: startIdx, timestamp: event.overlay.points[0].timestamp };
+            const resolvedRightPt = xAxis
+              ? pixelXToDataIndexAndTimestamp(dataIndexToPixelX(endIdx, xAxis), xAxis)
+              : { dataIndex: endIdx, timestamp: event.overlay.points[1].timestamp };
+
+            // Lock the two resize anchors cleanly to the top-left (maxHigh) & bottom-right (minLow)
+            // bounds of the created candles so anchors attach to the candles and never capture extra bars on drag.
+            event.overlay.points[0] = {
+              ...event.overlay.points[0],
+              dataIndex: resolvedLeftPt.dataIndex,
+              timestamp: resolvedLeftPt.timestamp ?? event.overlay.points[0].timestamp,
+              value: captured.maxHigh,
+            };
+            event.overlay.points[1] = {
+              ...event.overlay.points[1],
+              dataIndex: resolvedRightPt.dataIndex,
+              timestamp: resolvedRightPt.timestamp ?? event.overlay.points[1].timestamp,
+              value: captured.minLow,
+            };
+            event.overlay.extendData = {
+              ...(event.overlay.extendData || {}),
+              __capturedPattern: captured,
+            };
+            (event.overlay as any).__prevPoints = event.overlay.points.map((p: any) => ({
+              dataIndex: p.dataIndex,
+              timestamp: p.timestamp,
+              value: p.value,
+            }));
+          }
+        }
+      } else if (def.type === 'fixed-range-volume-profile' && event.overlay?.points?.length >= 2) {
+        const axes = overlayAxesMap.get(event.overlay.id);
+        syncFrvpBoundsPoints(event.overlay, axes?.xAxis, true);
+        (event.overlay as any).__prevPoints = event.overlay.points.map((p: any) => ({
+          dataIndex: p.dataIndex,
+          timestamp: p.timestamp,
+          value: p.value,
+        }));
+      } else if (def.type === 'anchored-volume-profile' && event.overlay?.points?.length >= 1) {
+        const axes = overlayAxesMap.get(event.overlay.id);
+        syncAvpAnchorToPoc(event.overlay, axes?.xAxis);
+        (event.overlay as any).__prevPoints = event.overlay.points.map((p: any) => ({
+          dataIndex: p.dataIndex,
+          timestamp: p.timestamp,
+          value: p.value,
+        }));
+      } else if (def.type === 'sector' && event.overlay?.points?.length >= 3) {
+        const axes = overlayAxesMap.get(event.overlay.id);
+        const xAxis = axes?.xAxis;
+        const yAxis = axes?.yAxis;
+        if (xAxis && yAxis) {
+          const ptsPx = event.overlay.points.map((pt: any) => ({
+            x: dataIndexToPixelX(Number(pt?.dataIndex ?? pt?.timestamp ?? 0), xAxis),
+            y: yAxis.convertToPixel(Number(pt?.value ?? 0))
+          }));
+          if (ptsPx.every((p: any) => p && Number.isFinite(p.x) && Number.isFinite(p.y))) {
+            const radius = Math.hypot(ptsPx[1].x - ptsPx[0].x, ptsPx[1].y - ptsPx[0].y);
+            const angle2 = Math.atan2(ptsPx[2].y - ptsPx[0].y, ptsPx[2].x - ptsPx[0].x);
+            const arcX = ptsPx[0].x + radius * Math.cos(angle2);
+            const arcY = ptsPx[0].y + radius * Math.sin(angle2);
+            const snappedX = pixelXToDataIndexAndTimestamp(arcX, xAxis);
+            const snappedPrice = yAxis.convertFromPixel(arcY);
+            if (Number.isFinite(snappedPrice) && Number.isFinite(snappedX.dataIndex)) {
+              event.overlay.points[2] = {
+                ...event.overlay.points[2],
+                dataIndex: snappedX.dataIndex,
+                timestamp: snappedX.timestamp,
+                value: snappedPrice
+              };
+            }
+          }
+        }
       }
 
       if (def.type === 'measure') {
@@ -2852,6 +3271,7 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
       window.dispatchEvent(new CustomEvent('tickerpen-draw-end', { detail: event }));
 
       if (event.overlay) {
+        (event.overlay as any).__justCompletedAt = Date.now();
         dispatchOverlaySettings(event.overlay);
       }
 
@@ -2896,6 +3316,8 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
       }
       if (dragIdx >= 0) {
         setGlobalActiveDragAnchor(dragIdx, event.overlay.id);
+      }
+      if (event.overlay) {
         (event.overlay as any).__activeDragAnchorIndex = dragIdx;
       }
 
@@ -2982,6 +3404,16 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
         (event.overlay as any).__moveStartMouse = null;
         (event.overlay as any).__moveSnapshot = null;
         (event.overlay as any).__prevPoints = null;
+      }
+      if (def.type === 'fixed-range-volume-profile' && event.overlay?.points?.length >= 2) {
+        const axes = overlayAxesMap.get(event.overlay.id);
+        syncFrvpBoundsPoints(event.overlay, axes?.xAxis, true);
+        dispatchOverlaySettings(event.overlay);
+      }
+      if (def.type === 'anchored-volume-profile' && event.overlay?.points?.length >= 1) {
+        const axes = overlayAxesMap.get(event.overlay.id);
+        syncAvpAnchorToPoc(event.overlay, axes?.xAxis);
+        dispatchOverlaySettings(event.overlay);
       }
       if (def.type === 'regression-trend') {
         (event.overlay as any).__regressionEditing = false;
@@ -3948,15 +4380,16 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
         // the authoritative source that survives magnet snapping (where the point
         // may have moved far from the cursor, breaking proximity detection).
         const storedDragIdx = (event.overlay as any).__activeDragAnchorIndex;
+        const hasExplicitBodyDrag = storedDragIdx === -1;
         if (typeof storedDragIdx === 'number' && storedDragIdx >= 0 && storedDragIdx < points.length) {
           draggedIndex = storedDragIdx;
         }
-        if (draggedIndex < 0 && key.includes('-anchor-')) {
+        if (!hasExplicitBodyDrag && draggedIndex < 0 && key.includes('-anchor-')) {
           const parts = key.split('-anchor-');
           draggedIndex = parseInt(parts[parts.length - 1], 10);
-        } else if (draggedIndex < 0 && typeof event.figureIndex === 'number' && event.figureIndex >= 0) {
+        } else if (!hasExplicitBodyDrag && draggedIndex < 0 && typeof event.figureIndex === 'number' && event.figureIndex >= 0) {
           draggedIndex = event.figureIndex;
-        } else if (draggedIndex < 0 && typeof event.figure?.figureIndex === 'number' && event.figure.figureIndex >= 0) {
+        } else if (!hasExplicitBodyDrag && draggedIndex < 0 && typeof event.figure?.figureIndex === 'number' && event.figure.figureIndex >= 0) {
           draggedIndex = event.figure.figureIndex;
         }
 
@@ -3968,7 +4401,7 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
         const yAxis = axes?.yAxis;
         if (!xAxis || !yAxis) return false;
 
-        if (draggedIndex < 0 && points.length > 0 && typeof event.x === 'number' && typeof event.y === 'number') {
+        if (!hasExplicitBodyDrag && draggedIndex < 0 && points.length > 0 && typeof event.x === 'number' && typeof event.y === 'number') {
           let nearest = Number.POSITIVE_INFINITY;
           for (let i = 0; i < points.length; i++) {
             const px = dataIndexToPixelX(Number(points[i].dataIndex ?? 0), xAxis);
@@ -4014,6 +4447,11 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
                   points[i].value = Number(basePt.value ?? 0) + deltaPrice;
                 }
               }
+              if (def.type === 'fixed-range-volume-profile') {
+                syncFrvpBoundsPoints(event.overlay, xAxis, false);
+              } else if (def.type === 'anchored-volume-profile') {
+                syncAvpAnchorToPoc(event.overlay, xAxis);
+              }
               event.overlay.points = [...points];
               try {
                 chart._chartStore?.setCrosshair?.({ x: event.x, y: event.y, paneId: 'candle_pane' }, { forceInvalidate: true });
@@ -4045,6 +4483,12 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
             points[draggedIndex].dataIndex = dataIndex;
             points[draggedIndex].timestamp = timestamp;
             points[draggedIndex].value = Number(draggedPrice);
+
+            if (def.type === 'fixed-range-volume-profile' && points.length >= 2) {
+              syncFrvpBoundsPoints(event.overlay, xAxis, false);
+            } else if (def.type === 'anchored-volume-profile' && points.length >= 1) {
+              syncAvpAnchorToPoc(event.overlay, xAxis);
+            }
 
             // Fib Retracement: Last anchor point (index 2) must not pass behind Anchor 1 (index 1) and must maintain a small gap
             if ((def.type === 'fib-retracement' || event.overlay.name === 'fib-retracement' || event.overlay.name === 'fibonacciLine') && points.length >= 3) {
@@ -4230,6 +4674,9 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
         return [];
       }
       const { isSelected, isHovered, isDrawing } = getOverlayState(overlay);
+      if (!isDrawing && !isPeriodVisible(overlay.extendData?.visibility)) {
+        return [];
+      }
 
       // Backfill missing timestamps on overlay points
       if (xAxis && overlay.points && coordinates) {
@@ -4347,7 +4794,7 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
         }
       }
 
-      if (def.type === 'parallel-channel' || def.type === 'disjoint-channel' || def.type === 'flat-top-bottom' || def.type === 'long-position' || def.type === 'short-position' || def.type === 'polyline' || def.type === 'path') {
+      if (def.type === 'parallel-channel' || def.type === 'disjoint-channel' || def.type === 'flat-top-bottom' || def.type === 'long-position' || def.type === 'short-position' || def.type === 'polyline' || def.type === 'path' || def.type === 'ghost-feed') {
         // Keep Ticker Pen' native point hit areas for dragging, but hide its
         // circles. The visible handles are drawn below at the exact boundary
         // and midpoint coordinates.
@@ -4414,11 +4861,16 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
       }
 
       // Translate Ticker Pen point timestamps and values to Anchors
-      const anchors = overlay.points.map((pt) => {
+      const anchors = overlay.points.map((pt, idx) => {
+        let resolvedIdx = pt.dataIndex;
+        if ((resolvedIdx === undefined || !Number.isFinite(Number(resolvedIdx))) && xAxis && coordinates[idx] && typeof coordinates[idx].x === 'number') {
+          const di = pixelXToDataIndexAndTimestamp(coordinates[idx].x, xAxis).dataIndex;
+          if (Number.isFinite(di)) resolvedIdx = di;
+        }
         return {
           time: (pt.timestamp ?? 0) as any,
           price: pt.value ?? 0,
-          dataIndex: pt.dataIndex
+          dataIndex: resolvedIdx
         };
       });
 
@@ -4523,6 +4975,14 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
         ? '#089981'
         : (def.type === 'arrow-mark-down' || def.type === 'arrowMarkDown')
         ? '#f23645'
+        : def.type === 'abcd-pattern'
+        ? '#AB47BC'
+        : def.type === 'triangle-pattern'
+        ? '#FF9800'
+        : def.type === 'three-drives-pattern'
+        ? '#26A69A'
+        : (def.type === 'date-price-range' || def.type === 'forecast')
+        ? 'auto'
         : '#2962FF';
       const rawLineColor = colorCandidates.find(c => c && !isColorTransparent(c)) || defaultToolColor;
       drawingStyle = { ...drawingStyle, lineColor: rawLineColor, color: rawLineColor };
@@ -4535,7 +4995,7 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
         (stylesAny.circle?.color && !isColorTransparent(stylesAny.circle.color)) ? stylesAny.circle.color : undefined
       ];
 
-      const rawFillColor = fillCandidates.find(f => f && !isColorTransparent(f));
+      const rawFillColor = fillCandidates.find(f => f && f !== 'auto' && !isColorTransparent(f));
       if (rawFillColor) {
         drawingStyle = { ...drawingStyle, fillColor: rawFillColor };
       }
@@ -4573,13 +5033,23 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
             highlighterWidth: rawWidth,
             borderSize: rawWidth
           } : {}),
-          ...(overlay.extendData?.lineOpacity !== undefined ? { opacity: overlay.extendData.lineOpacity } : (def.type === 'highlighter' ? { opacity: 0.4 } : {})),
-          ...(overlay.extendData?.fillColor !== undefined ? { filled: overlay.extendData?.fillColor !== 'transparent' && overlay.extendData?.fillColor !== 'rgba(0, 0, 0, 0)' } : {})
+          ...(overlay.extendData?.opacity !== undefined
+            ? { opacity: overlay.extendData.opacity }
+            : overlay.extendData?.lineOpacity !== undefined
+            ? { opacity: overlay.extendData.lineOpacity }
+            : (def.type === 'highlighter' ? { opacity: 0.4 } : {})),
+          ...(overlay.extendData?.markerSize !== undefined ? { size: overlay.extendData.markerSize } : {}),
+          ...(overlay.extendData?.filled !== undefined
+            ? { filled: overlay.extendData.filled }
+            : (overlay.extendData?.fillColor !== undefined && overlay.extendData?.fillColor !== 'auto'
+              ? { filled: overlay.extendData?.fillColor !== 'transparent' && overlay.extendData?.fillColor !== 'rgba(0, 0, 0, 0)' }
+              : {}))
         }
       );
 
       const isDrawingEarly = isDrawing && ((overlay.currentStep != null && overlay.currentStep < 2) || (overlay.points && overlay.points.length < 3));
       (toolInstance as any)._isDrawingEarly = isDrawingEarly;
+      (toolInstance as any)._isDrawing = isDrawing;
 
       // Automatically toggle upsideDown for signpost based on position relative to candle
       if (def.type === 'signpost') {
@@ -4765,7 +5235,21 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
           const end = Math.min(dataList.length - 1, Math.max(firstIndex, secondIndex));
           const source = (overlay.extendData as any)?.source || 'close';
           const rawSlice = dataList.slice(start, end + 1);
-          const values = rawSlice.map((item: any) => Number(item[source] ?? item.close)).filter(Number.isFinite);
+          const pickBarSource = (item: any): number => {
+            if (!item) return NaN;
+            switch (source) {
+              case 'open': return Number(item.open);
+              case 'high': return Number(item.high);
+              case 'low': return Number(item.low);
+              case 'hl2': return (Number(item.high) + Number(item.low)) / 2;
+              case 'hlc3': return (Number(item.high) + Number(item.low) + Number(item.close)) / 3;
+              case 'ohlc4': return (Number(item.open) + Number(item.high) + Number(item.low) + Number(item.close)) / 4;
+              case 'close':
+              default:
+                return Number(item.close);
+            }
+          };
+          const values = rawSlice.map(pickBarSource).filter(Number.isFinite);
 
           if (values.length >= 2) {
             if (typeof (toolInstance as any).setRegressionContext === 'function') {
@@ -4780,6 +5264,7 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
               overlay.extendData.regStartPrice = priceReg.startPrice;
               overlay.extendData.regEndPrice = priceReg.endPrice;
               overlay.extendData.regStdDev = priceReg.stdDev;
+              overlay.extendData.regPearsonR = priceReg.pearsonR;
               overlay.extendData.regStartTimestamp = dataList[start]?.timestamp ?? overlay.points[0]?.timestamp;
               overlay.extendData.regEndTimestamp = dataList[end]?.timestamp ?? overlay.points[1]?.timestamp;
 
@@ -4817,6 +5302,87 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
           if (firstBaseY !== null && secondBaseY !== null && Number.isFinite(firstBaseY) && Number.isFinite(secondBaseY)) {
             if (coordinates[0]) coordinates[0].y = firstBaseY;
             if (coordinates[1]) coordinates[1].y = secondBaseY;
+          }
+        }
+      }
+
+      if (
+        (def.type === 'anchored-vwap' ||
+          def.type === 'fixed-range-volume-profile' ||
+          def.type === 'anchored-volume-profile' ||
+          def.type === 'ghost-feed' ||
+          def.type === 'bars-pattern') &&
+        typeof (toolInstance as any).setChartContext === 'function'
+      ) {
+        const charts = getActiveGlobalCoreCharts();
+        const chart =
+          charts.find((c: any) => {
+            try {
+              return c.getOverlays({ id: overlay.id }).length > 0;
+            } catch {
+              return false;
+            }
+          }) ||
+          (window as any).__active_chart_instance__ ||
+          (globalThis as any).__active_chart_instance__;
+
+        const dataList = chart && typeof chart.getDataList === 'function' ? chart.getDataList() : [];
+        const resolvedIndices = overlay.points.map((pt: any, ptIdx: number) => {
+          if (
+            def.type === 'ghost-feed' ||
+            def.type === 'bars-pattern' ||
+            def.type === 'fixed-range-volume-profile' ||
+            def.type === 'anchored-volume-profile'
+          ) {
+            if (xAxis && coordinates[ptIdx] && typeof coordinates[ptIdx].x === 'number') {
+              const rawX = pixelXToDataIndexAndTimestamp(coordinates[ptIdx].x, xAxis);
+              if (Number.isFinite(rawX.dataIndex)) {
+                return rawX.dataIndex;
+              }
+            }
+            if (pt?.dataIndex !== undefined && Number.isFinite(Number(pt.dataIndex))) {
+              return Number(pt.dataIndex);
+            }
+            return -1;
+          }
+          let barIdx = -1;
+          if (Array.isArray(dataList) && dataList.length > 0 && pt?.timestamp !== undefined) {
+            barIdx = dataList.findIndex((item: any) => item.timestamp === pt.timestamp);
+          }
+          if (barIdx < 0 && xAxis && coordinates[ptIdx] && typeof coordinates[ptIdx].x === 'number') {
+            const converted = Math.round(Number(xAxis.convertFromPixel(coordinates[ptIdx].x)));
+            if (Number.isFinite(converted)) barIdx = converted;
+          }
+          if (barIdx < 0 && pt?.dataIndex !== undefined && Number.isFinite(Number(pt.dataIndex))) {
+            barIdx = Math.round(Number(pt.dataIndex));
+          }
+          return barIdx;
+        });
+
+        (toolInstance as any).setChartContext({
+          dataList: Array.isArray(dataList) ? dataList : [],
+          anchorIndices: resolvedIndices,
+          barToPixelX: (idx: number) => (xAxis ? dataIndexToPixelX(idx, xAxis) : null),
+          priceToPixelY: (price: number) => (yAxis ? yAxis.convertToPixel(price) : null),
+        });
+
+        if (
+          def.type === 'bars-pattern' &&
+          !isDrawing &&
+          !overlay.extendData?.__capturedPattern &&
+          Array.isArray(dataList) &&
+          dataList.length > 0 &&
+          overlay.points.length >= 2
+        ) {
+          const captured = captureBarsPatternFromContext(dataList, overlay.points, resolvedIndices);
+          if (captured) {
+            overlay.extendData = {
+              ...(overlay.extendData || {}),
+              __capturedPattern: captured
+            };
+            if (typeof (toolInstance as any).setBarsPatternOptions === 'function') {
+              (toolInstance as any).setBarsPatternOptions({ __capturedPattern: captured });
+            }
           }
         }
       }
@@ -5122,37 +5688,96 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
             ignoreEvent: true
           });
 
-          regressionFigures.push(
-            createBandLineFigure('regression-upper-line', extendedUpper.start, extendedUpper.end),
-            createBandLineFigure('regression-lower-line', extendedLower.start, extendedLower.end)
-          );
+          if (options.useUpperDeviation !== false) {
+            regressionFigures.push(createBandLineFigure('regression-upper-line', extendedUpper.start, extendedUpper.end));
+          }
+          if (options.useLowerDeviation !== false) {
+            regressionFigures.push(createBandLineFigure('regression-lower-line', extendedLower.start, extendedLower.end));
+          }
 
-          // Draw middle line (regression line) as fixed original dashed line in ash color - independent from drag bar color/style
-          regressionFigures.push({
-            key: 'regression-middle-line',
-            type: 'customDrawingRenderer',
-            attrs: {
-              drawFn: (ctx: CanvasRenderingContext2D) => {
-                ctx.save();
-                ctx.strokeStyle = '#787B86';
-                ctx.lineWidth = 1; // Low thickness
-                ctx.lineCap = 'round';
-                ctx.setLineDash([2, 5]);
-                ctx.beginPath();
-                ctx.moveTo(extendedMiddle.start.x, extendedMiddle.start.y);
-                ctx.lineTo(extendedMiddle.end.x, extendedMiddle.end.y);
-                ctx.stroke();
-                ctx.restore();
-              }
-            },
-            ignoreEvent: true
-          });
+          // Draw middle line (regression line) as fixed original dashed line when enabled
+          if (options.showMiddleLine !== false) {
+            regressionFigures.push({
+              key: 'regression-middle-line',
+              type: 'customDrawingRenderer',
+              attrs: {
+                drawFn: (ctx: CanvasRenderingContext2D) => {
+                  ctx.save();
+                  ctx.strokeStyle = '#787B86';
+                  ctx.lineWidth = 1; // Low thickness
+                  ctx.lineCap = 'round';
+                  ctx.setLineDash([2, 5]);
+                  ctx.beginPath();
+                  ctx.moveTo(extendedMiddle.start.x, extendedMiddle.start.y);
+                  ctx.lineTo(extendedMiddle.end.x, extendedMiddle.end.y);
+                  ctx.stroke();
+                  ctx.restore();
+                }
+              },
+              ignoreEvent: true
+            });
+          }
+
+          // Draw Pearson's R and/or custom text badge when enabled
+          const regCustomLabel = options.showLabel !== false ? (options.labelText || '').trim() : '';
+          const regParts: string[] = [];
+          if (regCustomLabel) regParts.push(regCustomLabel);
+          if (options.showPearsonR) {
+            const pearsonR = Number(priceReg?.pearsonR ?? overlay.extendData?.regPearsonR ?? 0);
+            if (Number.isFinite(pearsonR)) {
+              regParts.push(`R = ${pearsonR.toFixed(4)}`);
+            }
+          }
+          if (regParts.length > 0) {
+            const align = options.labelAlign ?? 'center';
+            const vAlign = options.labelVAlign ?? 'bottom';
+            const badgeStyle = resolveLabelBadgeStyle(options, color, 'rgba(30, 34, 45, 0.92)', true);
+            if (options.labelTextColor === undefined) {
+              badgeStyle.textColor = '#d1d4dc';
+            }
+            const regText = regParts.join(' · ');
+            const sortSeg = (p0: any, p1: any) => (p1.x < p0.x ? [p1, p0] : [p0, p1]);
+            const [uL, uR] = sortSeg(upperFirst, upperSecond);
+            const [mL, mR] = sortSeg(baseFirst, baseSecond);
+            const [lL, lR] = sortSeg(lowerFirst, lowerSecond);
+            const [segL, segR] =
+              vAlign === 'top' ? [uL, uR] : vAlign === 'middle' ? [mL, mR] : [lL, lR];
+            const tPos = align === 'left' ? 0.12 : align === 'right' ? 0.88 : 0.5;
+            const rX = segL.x + (segR.x - segL.x) * tPos;
+            const rLineY = segL.y + (segR.y - segL.y) * tPos;
+            const offsetDist = Math.max(16, Math.round(((badgeStyle.fontSize ?? 11) + 8) / 2 + 8));
+            const rY =
+              vAlign === 'top'
+                ? rLineY - offsetDist
+                : vAlign === 'middle'
+                ? rLineY
+                : rLineY + offsetDist;
+            regressionFigures.push({
+              key: 'regression-pearson-r',
+              type: 'customDrawingRenderer',
+              attrs: {
+                drawFn: (ctx: CanvasRenderingContext2D) => {
+                  drawCrispPillLabel(
+                    ctx,
+                    regText,
+                    { x: rX, y: rY },
+                    { ...badgeStyle, align, padX: 6, padY: 4 },
+                    1
+                  );
+                }
+              },
+              ignoreEvent: true
+            });
+          }
         }
       }
 
       const anchorFigures: any[] = [];
       if (def.type === 'regression-trend' && coordinates.length >= 1) {
         const { isSelected, isHovered, isDrawing } = getOverlayState(overlay);
+      if (!isDrawing && !isPeriodVisible(overlay.extendData?.visibility)) {
+        return [];
+      }
         const isEditing = regressionEditingStates.get(overlay.id) === true || (overlay as any).__regressionEditing === true;
         const regPlacedCount = isDrawing ? (overlay.points ? Math.max(0, overlay.points.length - 1) : 0) : 2;
         if (isSelected || isHovered || isDrawing || isEditing) {
@@ -5299,15 +5924,27 @@ export const tickerPenOverlays: OverlayTemplate[] = TOOL_DEFINITIONS.map(def => 
               overlay.points[0].dataIndex === overlay.points[overlay.points.length - 1].dataIndex &&
               overlay.points[0].value === overlay.points[overlay.points.length - 1].value));
 
+        const customControlPoints = typeof (toolInstance as any).getControlPoints === 'function'
+          ? ((toolInstance as any).getControlPoints(viewport) || [])
+          : [];
+        const cpByIndex = new Map<number, { x: number; y: number }>();
+        customControlPoints.forEach((cp: any, cpIdx: number) => {
+          const idx = typeof cp?.index === 'number' ? cp.index : cpIdx;
+          if (cp && Number.isFinite(cp.x) && Number.isFinite(cp.y)) {
+            cpByIndex.set(idx, { x: cp.x, y: cp.y });
+          }
+        });
+
         coordinates.forEach((handle: any, index: number) => {
           if (!handle) return;
           // Skip the duplicate final closing anchor for closed polylines so it behaves as a single point
           if (isClosedPolyline && index === coordinates.length - 1) return;
 
+          const alignedHandle = cpByIndex.get(index) || handle;
           anchorFigures.push({
             key: `${def.type}-anchor-${index}`,
             type: 'rect',
-            attrs: { x: handle.x - 8, y: handle.y - 8, width: 16, height: 16 },
+            attrs: { x: alignedHandle.x - 8, y: alignedHandle.y - 8, width: 16, height: 16 },
             styles: {
               style: 'fill',
               color: 'rgba(0, 0, 0, 0)',
@@ -5727,6 +6364,7 @@ const createElliottWaveOverlay = (name: string, totalStep: number, labels: strin
           dispatchOverlaySettings(event.overlay);
         }
       } catch (e) {}
+      window.dispatchEvent(new CustomEvent('save-history-state'));
       return false;
     },
     onDrawEnd: (event: any) => {
@@ -5735,12 +6373,16 @@ const createElliottWaveOverlay = (name: string, totalStep: number, labels: strin
           dispatchOverlaySettings(event.overlay);
         }
       } catch (e) {}
+      window.dispatchEvent(new CustomEvent('save-history-state'));
       return false;
     },
     createPointFigures: (params: OverlayCreateFiguresCallbackParams<any>) => {
       const { coordinates, overlay } = params;
       const figures: any[] = [];
       const { isSelected, isHovered, isDrawing } = getOverlayState(overlay);
+      if (!isDrawing && !isPeriodVisible(overlay.extendData?.visibility)) {
+        return [];
+      }
       const isStart = typeof (overlay as any).isStart === 'function' ? (overlay as any).isStart() : (overlay.currentStep === 1 || overlay.currentStep === 0);
       const placedCount = isDrawing
         ? (isStart ? 0 : (typeof overlay.currentStep === 'number' ? Math.max(0, overlay.currentStep - 1) : (overlay.points ? Math.max(0, overlay.points.length - 1) : 0)))
@@ -5974,6 +6616,7 @@ export const elliottWavePath: OverlayTemplate = {
         dispatchOverlaySettings(event.overlay);
       }
     } catch (e) {}
+    window.dispatchEvent(new CustomEvent('save-history-state'));
     return false;
   },
   onDrawEnd: (event: any) => {
@@ -5982,6 +6625,7 @@ export const elliottWavePath: OverlayTemplate = {
         dispatchOverlaySettings(event.overlay);
       }
     } catch (e) {}
+    window.dispatchEvent(new CustomEvent('save-history-state'));
     return false;
   },
   createPointFigures: (params: OverlayCreateFiguresCallbackParams<any>) => {
@@ -6130,6 +6774,7 @@ export const emojiOverlay: OverlayTemplate = {
         dispatchOverlaySettings(event.overlay);
       }
     } catch (e) {}
+    window.dispatchEvent(new CustomEvent('save-history-state'));
     return false;
   },
   onDrawEnd: (event: any) => {
@@ -7711,6 +8356,7 @@ export const tableOverlay: OverlayTemplate = {
         }
       }));
     } catch (e) { }
+    window.dispatchEvent(new CustomEvent('save-history-state'));
     return false;
   },
   onSelected: (event: any) => {
@@ -8022,28 +8668,23 @@ if (typeof window !== 'undefined') {
       }
     }
 
-    // Complete polyline or path drawing on double-click
+    // Complete polyline, path, or ghost-feed drawing on double-click of the last placing point
     if (chart._chartStore) {
       const info = chart._chartStore.getProgressOverlayInfo();
       if (info) {
         const progressOverlay = info.overlay;
-        if (progressOverlay && (progressOverlay.name === 'polyline' || progressOverlay.name === 'path') && progressOverlay.isDrawing()) {
-          // Clean up duplicate trailing point added by double-click
-          if (progressOverlay.points && progressOverlay.points.length >= 3) {
-            const pts = progressOverlay.points;
-            const pLast = pts[pts.length - 1];
-            const pPrev = pts[pts.length - 2];
-            if (pLast && pPrev) {
-              const dIdx = Math.abs(Number(pLast.dataIndex ?? 0) - Number(pPrev.dataIndex ?? 0));
-              const dVal = Math.abs(Number(pLast.value ?? 0) - Number(pPrev.value ?? 0));
-              if (dIdx < 0.5 && dVal < (Number(pPrev.value) * 0.01 || 1)) {
-                pts.pop();
-              }
-            }
-          }
+        if (
+          progressOverlay &&
+          (progressOverlay.name === 'polyline' || progressOverlay.name === 'path' || progressOverlay.name === 'ghost-feed') &&
+          progressOverlay.isDrawing()
+        ) {
+          trimTrailingDuplicatePoints(progressOverlay);
           checkAndClosePolyline(progressOverlay);
           progressOverlay.forceComplete();
           chart._chartStore.progressOverlayComplete();
+          if (typeof chart.updatePane === 'function') {
+            chart.updatePane(1);
+          }
           if (typeof progressOverlay.onDrawEnd === 'function') {
             try { progressOverlay.onDrawEnd({ overlay: progressOverlay, chart }); } catch (e) { }
           }
@@ -8059,6 +8700,69 @@ if (typeof window !== 'undefined') {
     // Get hovered overlay instance
     const overlay = chart._chartStore?.getHoverOverlayInfo()?.overlay;
     if (!overlay) return;
+
+    if (overlay.name === 'ghost-feed' || overlay.name === 'ghostFeed') {
+      const completedAgo = Date.now() - Number((overlay as any).__justCompletedAt || 0);
+      if (completedAgo > 400) {
+        dispatchOverlaySettings(overlay, { openGhostFeedSettings: true });
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+
+    const configurableToolSet = new Set([
+      'bars-pattern', 'barspattern',
+      'sector', 'projection',
+      'gann-box', 'gannbox', 'box',
+      'gann-fan', 'gannfan', 'fan',
+      'gann-square', 'gannsquare', 'square',
+      'price-range', 'pricerange',
+      'date-range', 'daterange',
+      'date-price-range', 'datepricerange',
+      'forecast',
+      'anchored-vwap', 'anchoredvwap',
+      'fixed-range-volume-profile', 'fixedrangevolumeprofile',
+      'anchored-volume-profile', 'anchoredvolumeprofile',
+      'time-cycles', 'timecycles',
+      'cyclic-lines', 'cycliclines',
+      'sine-line', 'sineline',
+      'parallel-channel', 'parallelchannel', 'parallelstraightline',
+      'flat-top-bottom', 'flattopbottom',
+      'disjoint-channel', 'disjointchannel',
+      'regression-trend', 'regressiontrend',
+      'trend-line', 'trendline',
+      'ray', 'arrow',
+      'extended-line', 'extendedline',
+      'info-line', 'infoline',
+      'trend-angle', 'trendangle',
+      'horizontal-line', 'horizontalline', 'horizontalstraightline',
+      'horizontal-ray', 'horizontalray', 'horizontalrayline',
+      'vertical-line', 'verticalline', 'verticalstraightline',
+      'cross-line', 'crossline',
+      'rectangle',
+      'rotated-rectangle', 'rotatedrectangle',
+      'circle', 'triangle', 'ellipse', 'arc',
+      'path', 'polyline', 'curve', 'double-curve', 'doublecurve',
+      'brush', 'highlighter',
+      'arrow-mark-up', 'arrowmarkup',
+      'arrow-mark-down', 'arrowmarkdown',
+      'xabcd-pattern', 'xabcdpattern',
+      'cypher-pattern', 'cypherpattern',
+      'abcd-pattern', 'abcdpattern',
+      'triangle-pattern', 'trianglepattern',
+      'three-drives-pattern', 'threedrivespattern',
+      'head-and-shoulders', 'headandshoulders'
+    ]);
+    if (configurableToolSet.has((overlay.name || '').toLowerCase())) {
+      const completedAgo = Date.now() - Number((overlay as any).__justCompletedAt || 0);
+      if (completedAgo > 400) {
+        dispatchOverlaySettings(overlay, { openToolSettings: true });
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
 
     if (overlay.name === 'table') {
       if (!overlay.points || overlay.points.length < 2) return;
@@ -8274,7 +8978,9 @@ if (typeof window !== 'undefined') {
                 { passive: false }
               );
 
-              document.body.appendChild(slashPopup);
+              getPortalContainer().appendChild(slashPopup);
+            } else {
+              ensureMountedInPortalHost(slashPopup);
             }
 
             slashPopup.innerHTML = '';
@@ -8492,13 +9198,12 @@ if (typeof window !== 'undefined') {
     const isTextBox = overlay.name === 'text-box';
     const isTextAnnotation = overlay.name === 'text-annotation' || overlay.name === 'simpleAnnotation';
     const isSignpost = overlay.name === 'signpost';
-    const isCallout = overlay.name === 'callout';
     const isNote = overlay.name === 'note';
 
-    const isAnnotationTool = isPin || isComment || isFlag || isAnchoredText || isTextBox || isTextAnnotation || isSignpost || isCallout || isNote;
+    const isAnnotationTool = isPin || isComment || isFlag || isAnchoredText || isTextBox || isTextAnnotation || isSignpost || isNote;
 
     if (isAnnotationTool) {
-      const anchorPoint = (isAnchoredText || isCallout) ? (overlay.points[1] || overlay.points[0]) : overlay.points[0];
+      const anchorPoint = isAnchoredText ? (overlay.points[1] || overlay.points[0]) : overlay.points[0];
       if (!anchorPoint) return;
 
       const p = chart.convertToPixel([anchorPoint], { paneId: 'candle_pane' })?.[0]
@@ -8519,7 +9224,7 @@ if (typeof window !== 'undefined') {
       }
 
       // Current text on the tool
-      const text = ((isPin || isFlag) ? (overlay.extendData?.label ?? overlay.extendData?.text) : overlay.extendData?.text) ?? 'Add text';
+      const text = ((isPin || isFlag) ? (overlay.extendData?.label ?? overlay.extendData?.text) : overlay.extendData?.text) ?? (isNote ? 'Note' : 'Add text');
       const fontSize = (overlay.extendData?.fontSize) ?? (isTextBox || isTextAnnotation ? 14 : 11);
 
       const container = chart.getContainer();
@@ -8567,26 +9272,26 @@ if (typeof window !== 'undefined') {
         input.style.backgroundColor = 'transparent';
         input.style.border = 'none';
         input.style.boxShadow = 'none';
-      } else if (isSignpost || isNote) {
+      } else if (isNote) {
+        const fWeight = overlay.extendData?.fontWeight || 'normal';
+        const fStyle = overlay.extendData?.fontStyle || 'normal';
+        const textColor = overlay.extendData?.textColor || '#000000';
+        input.style.font = `${fStyle} ${fWeight} ${fontSize}px 'Rubik', sans-serif`;
+        input.style.color = textColor;
+        input.style.textAlign = 'left';
+        input.style.caretColor = textColor;
+        input.style.padding = '8px 8px 8px 28px';
+      } else if (isSignpost) {
         const textColor = overlay.extendData?.textColor || '#000000';
         input.style.font = "bold 11px 'Rubik', sans-serif";
         input.style.color = textColor;
         input.style.textAlign = 'center';
         input.style.caretColor = textColor;
         input.style.padding = '6px 12px';
-        if (isSignpost) {
-          input.style.whiteSpace = 'pre-wrap';
-          input.style.backgroundColor = 'transparent';
-          input.style.border = 'none';
-          input.style.boxShadow = 'none';
-        }
-      } else if (isCallout) {
-        const textColor = overlay.extendData?.textColor || '#000000';
-        input.style.font = "bold 12px 'Rubik', sans-serif";
-        input.style.color = textColor;
-        input.style.textAlign = 'left';
-        input.style.caretColor = textColor;
-        input.style.padding = '8px';
+        input.style.whiteSpace = 'pre-wrap';
+        input.style.backgroundColor = 'transparent';
+        input.style.border = 'none';
+        input.style.boxShadow = 'none';
       } else {
         input.style.font = "bold 11px 'Rubik', sans-serif";
         input.style.color = overlay.extendData?.textColor || '#ffffff';
@@ -8687,17 +9392,19 @@ if (typeof window !== 'undefined') {
           } else {
             input.style.left = `${Math.round(posX - textBoxPad)}px`;
           }
-        } else if (isCallout) {
-          const calloutFontSize = 12;
-          const boxWidth = maxTextWidth + 16;
-          const boxHeight = calloutFontSize + 16;
-          input.style.width = `${boxWidth}px`;
-          input.style.height = `${boxHeight}px`;
-          input.style.lineHeight = `${calloutFontSize}px`;
-          input.style.left = `${posX - 8}px`;
-          input.style.top = `${posY - boxHeight / 2}px`;
+        } else if (isNote) {
+          const noteBaseWidth = overlay.extendData?.width ?? 120;
+          const noteWidth = Math.max(noteBaseWidth, Math.min(340, maxTextWidth + 36));
+          const noteLineH = Math.ceil(fontSize * 1.3);
+          input.style.width = `${Math.ceil(noteWidth)}px`;
+          input.style.height = `${Math.max(40, lines.length * noteLineH + 16)}px`;
+          input.style.lineHeight = `${noteLineH}px`;
+          input.style.textAlign = 'left';
+          input.style.padding = '8px 8px 8px 28px';
+          input.style.left = `${posX}px`;
+          input.style.top = `${posY}px`;
         } else {
-          // Signpost & Notes — match canvas board geometry exactly
+          // Signpost — match canvas board geometry exactly
           const spFontSize = 11;
           const spPaddingX = 12;
           const spPaddingY = 6;
@@ -8766,7 +9473,7 @@ if (typeof window !== 'undefined') {
             __isEditingText: false
           };
         }
-        if (isTextBox || isTextAnnotation) {
+        if (isTextBox || isTextAnnotation || isNote) {
           window.dispatchEvent(new CustomEvent('update-text-content', {
             detail: {
               overlayId: overlay.id,
@@ -8849,7 +9556,7 @@ if (typeof window !== 'undefined') {
       const info = chart._chartStore.getProgressOverlayInfo();
       if (info) {
         const progressOverlay = info.overlay;
-        if (progressOverlay && (progressOverlay.name === 'polyline' || progressOverlay.name === 'path') && progressOverlay.isDrawing()) {
+        if (progressOverlay && (progressOverlay.name === 'polyline' || progressOverlay.name === 'path' || progressOverlay.name === 'ghost-feed') && progressOverlay.isDrawing()) {
           // Remove trailing cursor point
           if (progressOverlay.points && progressOverlay.points.length >= 3) {
             progressOverlay.points.length = progressOverlay.points.length - 1;
@@ -9013,11 +9720,14 @@ export function animateYAxisReset(coreChart: any, yAxis: any, duration = 280) {
     (yAxis as any)._realRange = rangeVal;
 
     if (progress < 1) {
-      if (typeof coreChart.updatePane === 'function') {
-        coreChart.updatePane(1);
+      if (typeof coreChart.layout === 'function') {
+        coreChart.layout({ measureWidth: false, update: true, buildYAxisTick: true });
+      } else if (typeof coreChart.updatePane === 'function') {
+        coreChart.updatePane(4);
       }
-      requestAnimationFrame(frame);
+      coreChart.__yAxisResetRafId = requestAnimationFrame(frame);
     } else {
+      coreChart.__yAxisResetRafId = null;
       if (typeof yAxis.setAutoCalcTickFlag === 'function') {
         yAxis.setAutoCalcTickFlag(true);
       }
@@ -9034,7 +9744,10 @@ export function animateYAxisReset(coreChart: any, yAxis: any, duration = 280) {
     }
   }
 
-  requestAnimationFrame(frame);
+  if (coreChart.__yAxisResetRafId) {
+    cancelAnimationFrame(coreChart.__yAxisResetRafId);
+  }
+  coreChart.__yAxisResetRafId = requestAnimationFrame(frame);
 }
 
 // Chart and Y-Axis interaction management
@@ -9059,7 +9772,7 @@ if (typeof window !== 'undefined') {
         const info = chart._chartStore.getProgressOverlayInfo();
         if (info) {
           const progressOverlay = info.overlay;
-          if (progressOverlay && (progressOverlay.name === 'polyline' || progressOverlay.name === 'path') && progressOverlay.isDrawing()) {
+          if (progressOverlay && (progressOverlay.name === 'polyline' || progressOverlay.name === 'path' || progressOverlay.name === 'ghost-feed') && progressOverlay.isDrawing()) {
             if (progressOverlay.points && progressOverlay.points.length >= 3) {
               progressOverlay.points.length = progressOverlay.points.length - 1;
             }
@@ -9078,7 +9791,25 @@ if (typeof window !== 'undefined') {
     }
   });
 
+  const isPositionOrUiTarget = (target: EventTarget | null) => {
+    const el = target as HTMLElement | null;
+    if (!el || typeof el.closest !== 'function') return false;
+    return Boolean(
+      el.closest(
+        '.tv-position-overlay-container, [class*="tv-position-"], [class*="tv-sl-"], [class*="tv-tp-"], [class*="tv-ep-"], .tv-badge-btn, .tv-pill-close-btn, .tv-line-drag-hitbox, .tv-target-value-btn, .tv-target-price-input, button, input, select, textarea, [class*="modal"], [class*="dialog"], [class*="popover"], [class*="dropdown"], [class*="toolbar"]'
+      )
+    );
+  };
+
   window.addEventListener('pointerdown', (e) => {
+    if ((window as any).__is_position_dragging__ || isPositionOrUiTarget(e.target)) {
+      isPointerDown = false;
+      isDraggingYAxis = false;
+      isDraggingMainChart = false;
+      activeDragChart = null;
+      return;
+    }
+
     const charts = getActiveGlobalCoreCharts();
     const chart = (window as any).__active_chart_instance__ || (charts.length > 0 ? charts[0] : null);
     if (!chart) {
@@ -9148,6 +9879,13 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pointermove', (e) => {
     lastPointerX = e.clientX;
     lastPointerY = e.clientY;
+
+    if ((window as any).__is_position_dragging__) {
+      isDraggingYAxis = false;
+      isDraggingMainChart = false;
+      activeDragChart = null;
+      return;
+    }
 
     if (!activeDragChart) return;
 
@@ -9220,6 +9958,7 @@ if (typeof window !== 'undefined') {
         if (typeof coreChart.updatePane === 'function') {
           coreChart.updatePane(4);
         }
+        (coreChart as any).__notifyPositionOverlay?.();
       }
       return;
     }
@@ -9270,6 +10009,7 @@ if (typeof window !== 'undefined') {
         if (typeof coreChart.layout === 'function') {
           coreChart.layout({ measureWidth: true, update: true, buildYAxisTick: true });
         }
+        (coreChart as any).__notifyPositionOverlay?.();
       }
     }
   }, true);

@@ -13,6 +13,7 @@ export interface ForecastOptions extends DrawingOptions {
   showPercentage?: boolean;
   showLabels?: boolean;
   filled?: boolean;
+  fillOpacity?: number;
 }
 
 /**
@@ -38,7 +39,7 @@ export class Forecast extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<ForecastOptions> = {}
   ) {
-    const { showPrices, showPercentage, showLabels, filled, ...baseOptions } = options;
+    const { showPrices, showPercentage, showLabels, filled, fillOpacity, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._forecastOptions = {
@@ -47,6 +48,9 @@ export class Forecast extends Drawing {
       showPercentage: showPercentage ?? true,
       showLabels: showLabels ?? true,
       filled: filled ?? true,
+      fillOpacity: typeof fillOpacity === 'number' && Number.isFinite(fillOpacity)
+        ? Math.max(0, Math.min(1, fillOpacity))
+        : 0.1,
     };
   }
 

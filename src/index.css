@@ -679,15 +679,31 @@ body.theme-light .paper-mode-badge {
 }
 .ticker-pen-pro-period-bar .item {
   color: #d1d4dc !important;
-  fill: #d1d4dc !important;
 }
 .ticker-pen-pro-period-bar .item:hover {
   color: #ffffff !important;
-  fill: #ffffff !important;
 }
 .ticker-pen-pro-period-bar .item.selected {
   color: #2962ff !important;
-  fill: #2962ff !important;
+}
+.ticker-pen-pro-period-bar .custom-btn-active,
+.ticker-pen-pro-period-bar .custom-btn-active svg {
+  color: #2962ff !important;
+  background-color: rgba(41, 98, 255, 0.15) !important;
+}
+.ticker-pen-pro-period-bar .menu-open > .custom-btn-active,
+.ticker-pen-pro-period-bar .custom-period-dropdown-container button,
+.ticker-pen-pro-period-bar .custom-charttype-dropdown-container button,
+.ticker-pen-pro-period-bar .custom-period-dropdown-container button:hover,
+.ticker-pen-pro-period-bar .custom-charttype-dropdown-container button:hover,
+.ticker-pen-pro-period-bar .custom-btn-active svg {
+  background-color: transparent !important;
+}
+.ticker-pen-pro-period-bar .custom-undo-btn[aria-disabled="true"],
+.ticker-pen-pro-period-bar .custom-redo-btn[aria-disabled="true"] {
+  opacity: 0.35 !important;
+  color: #787b86 !important;
+  cursor: default !important;
 }
 .ticker-pen-pro-period-bar .period {
   color: #d1d4dc !important;
@@ -825,32 +841,68 @@ body.theme-light .paper-mode-badge {
   background-color: #ebedf2 !important;
 }
 
-/* All text/icons in top bar → dark */
-[data-chrome-theme="light"] .ticker-pen-pro-period-bar .item,
-[data-chrome-theme="light"] .ticker-pen-pro-period-bar .period,
-[data-chrome-theme="light"] .ticker-pen-pro-period-bar button,
+/* All text/icons in top bar → dark (preserve active accent & disabled states) */
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .item:not(.custom-btn-active),
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .period:not(.selected),
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar button:not(.custom-btn-active):not(.selected),
 [data-chrome-theme="light"] .ticker-pen-pro-period-bar .label,
 [data-chrome-theme="light"] .ticker-pen-pro-period-bar span:not(.custom-layers-count-badge) {
   color: #131722 !important;
-  fill: #131722 !important;
 }
 
-/* SVGs in top bar → inherit dark color (skip accent-colored ones) */
-[data-chrome-theme="light"] .ticker-pen-pro-period-bar svg {
+/* Container wrappers around custom top-bar controls inherit dark ink unless active */
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-period-dropdown-container:not(.menu-open),
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-charttype-dropdown-container:not(.menu-open),
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-indicators-container,
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-layout-dropdown-container:not(.menu-open),
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-layers-dropdown-container:not(.menu-open),
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-theme-container:not(.menu-open) {
+  color: #131722 !important;
+}
+
+/* SVGs in top bar → dark unless inside an active blue control or explicitly accent-colored */
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar svg:not([stroke="#2962ff"]):not([stroke="#2979ff"]) {
+  color: inherit !important;
+}
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar button:not(.custom-btn-active):not([aria-disabled="true"]) svg:not([stroke="#2962ff"]):not([stroke="#2979ff"]) {
   color: #131722 !important;
 }
 [data-chrome-theme="light"] .ticker-pen-pro-period-bar svg[stroke="#2962ff"],
-[data-chrome-theme="light"] .ticker-pen-pro-period-bar svg[stroke="#2979ff"] {
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar svg[stroke="#2979ff"],
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-btn-active,
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-btn-active svg,
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .menu-open > button.custom-btn-active {
   color: #2962ff !important;
+}
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-btn-active:not(.menu-open > .custom-btn-active) {
+  background-color: rgba(41, 98, 255, 0.14) !important;
+}
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .menu-open > .custom-btn-active,
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-period-dropdown-container button,
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-charttype-dropdown-container button,
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-period-dropdown-container button:hover,
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-charttype-dropdown-container button:hover {
+  background-color: transparent !important;
+}
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-undo-btn[aria-disabled="true"],
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-redo-btn[aria-disabled="true"] {
+  opacity: 0.38 !important;
+  color: #5d606b !important;
+}
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-undo-btn[aria-disabled="true"] svg,
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-redo-btn[aria-disabled="true"] svg {
+  color: #5d606b !important;
 }
 
 /* Hover on top bar items */
-[data-chrome-theme="light"] .ticker-pen-pro-period-bar .item:hover,
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .item:not(.custom-btn-active):not([aria-disabled="true"]):hover,
 [data-chrome-theme="light"] .ticker-pen-pro-period-bar .period:hover,
-[data-chrome-theme="light"] .ticker-pen-pro-period-bar button:hover {
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar button:not(.custom-btn-active):not([aria-disabled="true"]):hover {
   color: #000000 !important;
-  fill: #000000 !important;
   background-color: #ebedf2 !important;
+}
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar button:not(.custom-btn-active):not([aria-disabled="true"]):hover svg {
+  color: #000000 !important;
 }
 
 /* Selected/active period button in top bar -> black color with distinct background */
@@ -860,11 +912,32 @@ body.theme-light .paper-mode-badge {
 [data-chrome-theme="light"] .ticker-pen-pro-period-bar .item[data-selected="true"],
 [data-chrome-theme="light"] .ticker-pen-pro-period-bar .period[data-selected="true"] {
   color: #000000 !important;
-  fill: #000000 !important;
+  background-color: rgba(0, 0, 0, 0.08) !important;
+  font-weight: 700 !important;
+}
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-starred-period-btn {
+  color: #131722 !important;
+  background-color: transparent !important;
+}
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-starred-period-btn:hover {
+  color: #000000 !important;
+  background-color: #ebedf2 !important;
+}
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-starred-period-btn.selected,
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-starred-period-btn[data-selected="true"] {
+  color: #000000 !important;
   background-color: rgba(0, 0, 0, 0.08) !important;
   font-weight: 700 !important;
 }
 
+.ticker-pen-pro-period-bar .custom-symbol-selector {
+  color: #d1d4dc !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+}
+[data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-symbol-selector {
+  color: #131722 !important;
+  border-color: #d1d4dc !important;
+}
 /* Dividers in top bar */
 [data-chrome-theme="light"] .ticker-pen-pro-period-bar .custom-topbar-divider {
   background-color: #e0e3eb !important;
@@ -880,76 +953,118 @@ body.theme-light .paper-mode-badge {
   border-right: 1px solid #e0e3eb !important;
 }
 
-/* All sidebar buttons → dark crisp icons (exclude floating dragbars) */
-[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button) {
+/* Base sidebar buttons → dark crisp icons (preserve accent/danger/gold/open-arrow tones) */
+[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button):not([data-accent-tone]) {
   color: #131722 !important;
 }
-[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button) svg,
-[data-chrome-theme="light"] .custom-side-tool-panel > div svg:not(.custom-favorites-floating-toolbar svg):not(.custom-drawing-drag-toolbar svg) {
-  color: #131722 !important;
+[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button):not([data-accent-tone]) svg,
+[data-chrome-theme="light"] .custom-side-tool-panel > div svg:not(.custom-favorites-floating-toolbar svg):not(.custom-drawing-drag-toolbar svg):not([data-accent-tone] svg) {
+  color: inherit !important;
 }
 
-/* Sidebar button hover → darker (exclude floating dragbars) */
-[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button):hover {
+/* Sidebar button hover → darker (exclude floating dragbars & semantic tones) */
+[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button):not([data-accent-tone]):hover {
   color: #000000 !important;
   background-color: #ebedf2 !important;
 }
 
 /* Active tool button → blue accent */
-[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button)[style*="rgba(41, 98, 255"],
-[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button)[style*="rgba(41,98,255"] {
+[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button)[data-accent-tone="blue"] {
   color: #2962ff !important;
-  background-color: rgba(41, 98, 255, 0.12) !important;
 }
-[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button)[style*="rgba(41, 98, 255"] svg,
-[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button)[style*="rgba(41,98,255"] svg {
+[data-chrome-theme="light"] .custom-side-tool-panel button:not(.custom-favorites-floating-toolbar button):not(.custom-drawing-drag-toolbar button)[data-accent-tone="blue"] svg {
   color: #2962ff !important;
 }
 
-/* ── FAVORITES & DRAWING DRAGBARS (Preserve native dark colors, never black icons) ── */
-.custom-favorites-floating-toolbar,
-[data-chrome-theme="light"] .custom-favorites-floating-toolbar {
+/* ── FAVORITES & DRAWING DRAGBARS (Adapt cleanly to Dark and Light themes) ── */
+html:not([data-chrome-theme="light"]) .custom-favorites-floating-toolbar,
+html:not([data-chrome-theme="light"]) .custom-drawing-drag-toolbar {
   background-color: #1e222d !important;
   border: 1px solid #2a2e39 !important;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.65) !important;
   color: #d1d4dc !important;
 }
-
-.custom-favorites-floating-toolbar button,
-[data-chrome-theme="light"] .custom-favorites-floating-toolbar button {
-  color: #787b86 !important;
-  background-color: transparent !important;
+[data-chrome-theme="light"] .custom-favorites-floating-toolbar,
+[data-chrome-theme="light"] .custom-drawing-drag-toolbar,
+[data-chrome-theme="light"] .tradingview-table-drag-toolbar {
+  background-color: #ffffff !important;
+  border: 1px solid #e0e3eb !important;
+  box-shadow: 0 4px 16px rgba(19, 23, 34, 0.12) !important;
+  color: #131722 !important;
 }
-
-.custom-favorites-floating-toolbar button svg,
-[data-chrome-theme="light"] .custom-favorites-floating-toolbar button svg {
-  color: #787b86 !important;
+[data-chrome-theme="light"] .custom-favorites-floating-toolbar button:not([style*="rgba(41, 98, 255"]):not([style*="rgba(41,98,255"]):not([style*="#f5c518"]):not([style*="#ef5350"]):not([style*="#f23645"]),
+[data-chrome-theme="light"] .custom-drawing-drag-toolbar button:not([style*="rgba(41, 98, 255"]):not([style*="rgba(41,98,255"]):not([style*="#2962ff"]):not([style*="#2979ff"]):not([style*="#ef5350"]):not([style*="#f23645"]):not([style*="#f59e0b"]):not([data-color-picker-trigger="true"]),
+[data-chrome-theme="light"] .tradingview-table-drag-toolbar button:not([style*="rgba(41, 98, 255"]):not([style*="rgba(41,98,255"]):not([style*="#2962ff"]):not([style*="#2979ff"]):not([style*="#ef5350"]):not([style*="#f23645"]):not([style*="#f59e0b"]):not([data-color-picker-trigger="true"]) {
+  color: #131722 !important;
 }
-
-.custom-favorites-floating-toolbar button:hover,
-[data-chrome-theme="light"] .custom-favorites-floating-toolbar button:hover {
-  color: #ffffff !important;
-  background-color: rgba(255, 255, 255, 0.08) !important;
+[data-chrome-theme="light"] .custom-favorites-floating-toolbar button:not([style*="rgba(41, 98, 255"]):not([style*="rgba(41,98,255"]):not([data-color-picker-trigger="true"]):hover,
+[data-chrome-theme="light"] .custom-drawing-drag-toolbar button:not([style*="rgba(41, 98, 255"]):not([style*="rgba(41,98,255"]):not([style*="#f23645"]):not([style*="#ef5350"]):not([data-color-picker-trigger="true"]):hover,
+[data-chrome-theme="light"] .tradingview-table-drag-toolbar button:not([style*="rgba(41, 98, 255"]):not([style*="rgba(41,98,255"]):not([style*="#f23645"]):not([style*="#ef5350"]):not([data-color-picker-trigger="true"]):hover {
+  color: #000000 !important;
+  background-color: #ebedf2 !important;
 }
-
-.custom-favorites-floating-toolbar button:hover svg,
-[data-chrome-theme="light"] .custom-favorites-floating-toolbar button:hover svg {
-  color: #ffffff !important;
-}
-
-.custom-favorites-floating-toolbar button[style*="rgba(41, 98, 255"],
-.custom-favorites-floating-toolbar button[style*="rgba(41,98,255"],
 [data-chrome-theme="light"] .custom-favorites-floating-toolbar button[style*="rgba(41, 98, 255"],
-[data-chrome-theme="light"] .custom-favorites-floating-toolbar button[style*="rgba(41,98,255"] {
-  color: #2979ff !important;
-  background-color: rgba(41, 98, 255, 0.18) !important;
+[data-chrome-theme="light"] .custom-favorites-floating-toolbar button[style*="rgba(41,98,255"],
+[data-chrome-theme="light"] .custom-drawing-drag-toolbar button[style*="rgba(41, 98, 255"],
+[data-chrome-theme="light"] .custom-drawing-drag-toolbar button[style*="rgba(41,98,255"],
+[data-chrome-theme="light"] .tradingview-table-drag-toolbar button[style*="rgba(41, 98, 255"],
+[data-chrome-theme="light"] .tradingview-table-drag-toolbar button[style*="rgba(41,98,255"] {
+  color: #2962ff !important;
+  background-color: rgba(41, 98, 255, 0.14) !important;
+}
+[data-chrome-theme="light"] .custom-favorites-floating-toolbar > div[style*="#2a2e39"],
+[data-chrome-theme="light"] .custom-drawing-drag-toolbar > div[style*="#2a2e39"],
+[data-chrome-theme="light"] .tradingview-table-drag-toolbar > div[style*="#2a2e39"],
+[data-chrome-theme="light"] .custom-drawing-drag-toolbar div[style*="rgba(255,255,255,0.08)"],
+[data-chrome-theme="light"] .tradingview-table-drag-toolbar div[style*="rgba(255,255,255,0.08)"] {
+  background-color: #e0e3eb !important;
+}
+[data-chrome-theme="light"] .custom-drawing-drag-toolbar div[style*="#1e222d"],
+[data-chrome-theme="light"] .custom-drawing-drag-toolbar div[style*="background-color: rgb(30, 34, 45)"],
+[data-chrome-theme="light"] .tradingview-table-drag-toolbar div[style*="#1e222d"],
+[data-chrome-theme="light"] .tradingview-table-drag-toolbar div[style*="background-color: rgb(30, 34, 45)"] {
+  background-color: #ffffff !important;
+  border-color: #e0e3eb !important;
+  box-shadow: 0 8px 24px rgba(19, 23, 34, 0.12) !important;
+  color: #131722 !important;
+}
+[data-chrome-theme="light"] .custom-drawing-drag-toolbar div[style*="#1e222d"] > div,
+[data-chrome-theme="light"] .tradingview-table-drag-toolbar div[style*="#1e222d"] > div {
+  color: #131722 !important;
+}
+[data-chrome-theme="light"] .custom-drawing-drag-toolbar div[style*="#1e222d"] > div:hover,
+[data-chrome-theme="light"] .tradingview-table-drag-toolbar div[style*="#1e222d"] > div:hover {
+  background-color: #f0f3fa !important;
+  color: #000000 !important;
 }
 
-.custom-favorites-floating-toolbar button[style*="rgba(41, 98, 255"] svg,
-.custom-favorites-floating-toolbar button[style*="rgba(41,98,255"] svg,
-[data-chrome-theme="light"] .custom-favorites-floating-toolbar button[style*="rgba(41, 98, 255"] svg,
-[data-chrome-theme="light"] .custom-favorites-floating-toolbar button[style*="rgba(41,98,255"] svg {
-  color: #2979ff !important;
+/* Custom Number Adjuster inside modals */
+[data-chrome-theme="light"] .custom-number-adjuster {
+  background-color: #f0f3fa !important;
+  border-color: #d1d4dc !important;
+}
+[data-chrome-theme="light"] .custom-number-adjuster .custom-number-input {
+  color: #131722 !important;
+}
+[data-chrome-theme="light"] .custom-number-adjuster > div {
+  border-left-color: #d1d4dc !important;
+}
+[data-chrome-theme="light"] .custom-number-adjuster .spinner-btn {
+  background: #e8ecf4 !important;
+  border-bottom-color: #d1d4dc !important;
+  color: #5d606b !important;
+}
+[data-chrome-theme="light"] .custom-number-adjuster .spinner-btn:hover {
+  background: #dce2ee !important;
+  color: #131722 !important;
+}
+
+/* Bottom-right settings icon at axis intersection */
+[data-chrome-theme="light"] .custom-chart-settings-icon {
+  color: #5d606b !important;
+}
+[data-chrome-theme="light"] .custom-chart-settings-icon:hover {
+  color: #131722 !important;
 }
 
 /* Sidebar divider lines */
@@ -967,7 +1082,7 @@ body.theme-light .paper-mode-badge {
 }
 
 
-/* ── ALL POPOVERS, DROPDOWNS, MENUS (excluding chart drag bar) ── */
+/* ── ALL POPOVERS, DROPDOWNS, MENUS ── */
 [data-chrome-theme="light"] .custom-tool-popover-menu,
 [data-chrome-theme="light"] .custom-timeframe-dropdown-menu,
 [data-chrome-theme="light"] .custom-charttype-dropdown-menu,
@@ -986,24 +1101,15 @@ body.theme-light .paper-mode-badge {
   color: #131722 !important;
 }
 
-/* All text inside these menus → dark */
-[data-chrome-theme="light"] .custom-tool-popover-menu *,
-[data-chrome-theme="light"] .custom-timeframe-dropdown-menu *,
-[data-chrome-theme="light"] .custom-charttype-dropdown-menu *,
-[data-chrome-theme="light"] .custom-theme-dropdown-menu *,
-[data-chrome-theme="light"] .custom-indicators-popover-menu *,
-[data-chrome-theme="light"] .custom-fav-indicators-popover-menu *,
-[data-chrome-theme="light"] .custom-layout-dropdown-menu *,
-[data-chrome-theme="light"] .custom-layouts-dropdown * {
-  color: #131722 !important;
-}
-
-/* SVGs inside menus → dark */
+/* Base text and SVGs inside menus adapt without clobbering accents/stars/checkmarks */
 [data-chrome-theme="light"] .custom-tool-popover-menu svg,
+[data-chrome-theme="light"] .custom-timeframe-dropdown-menu svg,
+[data-chrome-theme="light"] .custom-charttype-dropdown-menu svg,
+[data-chrome-theme="light"] .custom-theme-dropdown-menu svg,
 [data-chrome-theme="light"] .custom-indicators-popover-menu svg,
 [data-chrome-theme="light"] .custom-fav-indicators-popover-menu svg,
 [data-chrome-theme="light"] .custom-layout-dropdown-menu svg {
-  color: #131722 !important;
+  color: inherit;
 }
 
 /* Hover inside menus */
@@ -1013,7 +1119,6 @@ body.theme-light .paper-mode-badge {
 [data-chrome-theme="light"] .custom-theme-dropdown-menu > div:hover,
 [data-chrome-theme="light"] .custom-indicators-popover-menu > div > div:hover,
 [data-chrome-theme="light"] .custom-fav-indicators-popover-menu > div > div:hover,
-[data-chrome-theme="light"] .custom-layout-dropdown-menu > div:hover,
 [data-chrome-theme="light"] .ticker-pen-pro-period-bar .list li:hover {
   background-color: #f0f3fa !important;
   color: #131722 !important;
@@ -1174,8 +1279,7 @@ html:not([data-chrome-theme="light"]) .custom-layout-dropdown-menu[data-current-
   background: #f7f9fd !important;
   border-bottom: 1px solid #e0e3eb !important;
 }
-[data-chrome-theme="light"] .custom-layers-header span,
-[data-chrome-theme="light"] .custom-layers-header svg {
+[data-chrome-theme="light"] .custom-layers-header span:not(.custom-layers-count-badge) {
   color: #131722 !important;
 }
 
@@ -1196,12 +1300,16 @@ html:not([data-chrome-theme="light"]) .custom-layout-dropdown-menu[data-current-
 [data-chrome-theme="light"] .custom-layer-tool-icon svg {
   color: #131722 !important;
 }
-[data-chrome-theme="light"] .custom-layer-action-btn {
+[data-chrome-theme="light"] .custom-layer-action-btn:not([data-locked="true"]):not([data-hidden="true"]) {
   color: #5d606b !important;
 }
-[data-chrome-theme="light"] .custom-layer-action-btn:hover {
+[data-chrome-theme="light"] .custom-layer-action-btn:not(.custom-layer-del-btn):not([data-locked="true"]):not([data-hidden="true"]):hover {
   color: #131722 !important;
   background-color: #ebedf2 !important;
+}
+[data-chrome-theme="light"] .custom-layer-action-btn.custom-layer-del-btn:hover {
+  color: #f23645 !important;
+  background-color: rgba(242, 54, 69, 0.12) !important;
 }
 /* Empty state */
 [data-chrome-theme="light"] .custom-layers-list-container > div[style*="text-align: center"] {
@@ -1594,6 +1702,18 @@ html:not([data-chrome-theme="light"]) .custom-layer-action-btn:hover {
 }
 
 /* Dropdown arrow rotation rules */
+.ticker-pen-pro-period-bar button:focus:not(:focus-visible) {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+/* Clear hover/pressed fills after a mouse click until the pointer leaves. */
+.ticker-pen-pro-period-bar button[data-click-shade-cleared="true"]:hover,
+.ticker-pen-pro-period-bar button[data-click-shade-cleared="true"]:active {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 .custom-timeframes-arrow-btn svg,
 .custom-charttype-arrow-btn svg,
 .custom-layout-arrow-btn svg,
@@ -1610,15 +1730,52 @@ html:not([data-chrome-theme="light"]) .custom-layer-action-btn:hover {
 }
 
 /* Indicator Legend Row Hover Toolbar */
+.custom-indicator-legend-row {
+  overflow: visible !important;
+}
+
 .custom-indicator-actions-toolbar {
   opacity: 0 !important;
   pointer-events: none !important;
   transition: opacity 0.15s ease-in-out !important;
+  background-color: rgba(20, 22, 30, 0.98) !important;
+  border: 1px solid #2a2e39 !important;
+  border-radius: 4px !important;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45) !important;
+  color: #ffffff;
+  width: max-content !important;
+  white-space: nowrap !important;
 }
 
-.custom-indicator-legend-row:hover .custom-indicator-actions-toolbar {
+.custom-indicator-actions-toolbar button {
+  flex-shrink: 0 !important;
+}
+
+.custom-indicator-legend-row:hover .custom-indicator-actions-toolbar,
+.custom-indicator-legend-row:focus-within .custom-indicator-actions-toolbar {
   opacity: 1 !important;
   pointer-events: auto !important;
+}
+
+[data-chrome-theme="light"] .custom-indicator-actions-toolbar {
+  background-color: rgba(255, 255, 255, 0.98) !important;
+  border-color: #d1d4dc !important;
+  box-shadow: 0 4px 12px rgba(19, 23, 34, 0.12) !important;
+  color: #131722 !important;
+}
+
+[data-chrome-theme="light"] .custom-indicator-actions-toolbar > span {
+  color: #131722 !important;
+}
+
+[data-chrome-theme="light"] .custom-indicator-actions-toolbar button {
+  color: #5d606b !important;
+}
+[data-chrome-theme="light"] .custom-indicator-actions-toolbar button:hover {
+  color: #131722 !important;
+}
+[data-chrome-theme="light"] .custom-indicator-actions-toolbar button[title="Delete"]:hover {
+  color: #f23645 !important;
 }
 
 /* ─── TradingView EP, SL, TP Position Indication Styles ─── */
@@ -1645,62 +1802,83 @@ html:not([data-chrome-theme="light"]) .custom-layer-action-btn:hover {
 }
 
 .tv-btn-reverse {
-  background-color: #1e222d !important;
-  transition: box-shadow 0.15s ease, transform 0.1s ease;
+  transition: box-shadow 0.15s ease, transform 0.12s ease, background-color 0.15s ease;
 }
 
 .tv-btn-reverse:hover,
 .tv-btn-reverse:active {
-  background-color: #1e222d !important;
-  box-shadow: inset 0 0 0 100px rgba(242, 54, 69, 0.22), 0 0 8px rgba(242, 54, 69, 0.45) !important;
+  box-shadow: inset 0 0 0 100px rgba(8, 153, 129, 0.18), 0 0 8px rgba(8, 153, 129, 0.35) !important;
+}
+
+.tv-position-overlay-container[data-chart-theme="light"] .tv-btn-reverse:hover,
+.tv-position-overlay-container[data-chart-theme="light"] .tv-btn-reverse:active {
+  box-shadow: inset 0 0 0 100px rgba(8, 153, 129, 0.12), 0 2px 8px rgba(15, 23, 42, 0.16) !important;
+}
+
+.tv-position-overlay-container[data-chart-theme="light"] .tv-position-tooltip,
+.tv-position-overlay-container[data-chart-theme="light"] .tv-drag-readout {
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16) !important;
+}
+
+.tv-order-toast {
+  background: rgba(24, 28, 39, 0.94);
+  color: #f0f3fa;
+}
+
+[data-chrome-theme="light"] .tv-order-toast {
+  background: rgba(255, 255, 255, 0.96) !important;
+  color: #131722 !important;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16) !important;
 }
 
 .tv-btn-dotted-tp {
-  background-color: #1e222d !important;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  background-color: #089981 !important;
+  color: #ffffff !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
 }
 
 .tv-btn-dotted-tp:hover,
 .tv-btn-dotted-tp:active {
-  background-color: #1e222d !important;
-  border-style: solid !important;
-  border-color: #089981 !important;
-  box-shadow: inset 0 0 0 100px rgba(8, 153, 129, 0.22), 0 0 8px rgba(8, 153, 129, 0.45) !important;
+  background-color: #0aa98e !important;
+  border-color: rgba(255, 255, 255, 0.35) !important;
+  box-shadow: 0 0 10px rgba(8, 153, 129, 0.45), 0 2px 6px rgba(0, 0, 0, 0.35) !important;
 }
 
 .tv-btn-dotted-sl {
-  background-color: #1e222d !important;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  background-color: #f23645 !important;
+  color: #ffffff !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
 }
 
 .tv-btn-dotted-sl:hover,
 .tv-btn-dotted-sl:active {
-  background-color: #1e222d !important;
-  border-style: solid !important;
-  border-color: #ff9800 !important;
-  box-shadow: inset 0 0 0 100px rgba(255, 152, 0, 0.22), 0 0 8px rgba(255, 152, 0, 0.45) !important;
+  background-color: #ff4757 !important;
+  border-color: rgba(255, 255, 255, 0.35) !important;
+  box-shadow: 0 0 10px rgba(242, 54, 69, 0.45), 0 2px 6px rgba(0, 0, 0, 0.35) !important;
 }
 
 .tv-sl-badge {
-  background-color: #1e222d !important;
-  transition: box-shadow 0.15s ease;
+  background-color: #f23645 !important;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .tv-sl-badge:hover,
 .tv-sl-badge:active {
-  background-color: #1e222d !important;
-  box-shadow: inset 0 0 0 100px rgba(255, 152, 0, 0.15), 0 0 10px rgba(255, 152, 0, 0.35), 0 2px 8px rgba(0, 0, 0, 0.6) !important;
+  background-color: #ff4757 !important;
+  box-shadow: 0 0 12px rgba(242, 54, 69, 0.45), 0 2px 8px rgba(0, 0, 0, 0.45) !important;
 }
 
 .tv-tp-badge {
-  background-color: #1e222d !important;
-  transition: box-shadow 0.15s ease;
+  background-color: #089981 !important;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .tv-tp-badge:hover,
 .tv-tp-badge:active {
-  background-color: #1e222d !important;
-  box-shadow: inset 0 0 0 100px rgba(8, 153, 129, 0.15), 0 0 10px rgba(8, 153, 129, 0.35), 0 2px 8px rgba(0, 0, 0, 0.6) !important;
+  background-color: #0aa98e !important;
+  box-shadow: 0 0 12px rgba(8, 153, 129, 0.45), 0 2px 8px rgba(0, 0, 0, 0.45) !important;
 }
 
 .tv-sl-badge:active,
@@ -1710,6 +1888,12 @@ html:not([data-chrome-theme="light"]) .custom-layer-action-btn:hover {
 
 .tv-pill-close-btn:hover {
   background: rgba(242, 54, 69, 0.25) !important;
+  color: #ffffff !important;
+}
+
+.tv-sl-badge .tv-pill-close-btn:hover,
+.tv-tp-badge .tv-pill-close-btn:hover {
+  background: rgba(0, 0, 0, 0.18) !important;
   color: #ffffff !important;
 }
 
@@ -1729,6 +1913,17 @@ html:not([data-chrome-theme="light"]) .custom-layer-action-btn:hover {
   }
 }
 
+@keyframes tvExecutionTooltipFade {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .tv-execution-marker {
   filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.5));
   user-select: none;
@@ -1744,7 +1939,7 @@ html:not([data-chrome-theme="light"]) .custom-layer-action-btn:hover {
 
 .tv-execution-tooltip {
   pointer-events: none;
-  font-family: -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif;
+  font-family: var(--font-sans, 'Rubik', -apple-system, BlinkMacSystemFont, sans-serif);
 }
 
 /* ==========================================================================
@@ -2009,4 +2204,65 @@ html:not([data-chrome-theme="light"]) .custom-layer-action-btn:hover {
   background-color: #f59e0b;
   animation: chartPulseGlow 1.8s infinite;
 }
+
+/* ── 2D EMOJI PICKER (CSS HOVER WITHOUT REACT RE-RENDERS) ── */
+.emoji-picker-search-input:focus {
+  border-color: #2962ff !important;
+}
+
+.emoji-picker-close-btn:hover {
+  color: #f0f3fa !important;
+}
+.custom-emoji-picker-container[data-light="true"] .emoji-picker-close-btn:hover {
+  color: #131722 !important;
+}
+
+.emoji-cat-btn {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 4px;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  color: #787b86;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.emoji-cat-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: #ffffff;
+}
+.custom-emoji-picker-container[data-light="true"] .emoji-cat-btn:hover {
+  background: #ebedf2;
+  color: #131722;
+}
+.emoji-cat-btn.is-active {
+  background: rgba(41, 98, 255, 0.15) !important;
+  color: #2962ff !important;
+}
+
+.emoji-grid-item {
+  width: 36px;
+  height: 36px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 4px;
+  transition: background-color 0.1s ease, transform 0.1s ease;
+}
+.emoji-grid-item:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+  transform: scale(1.15);
+}
+.custom-emoji-picker-container[data-light="true"] .emoji-grid-item:hover {
+  background-color: #f0f3fa;
+}
+
 

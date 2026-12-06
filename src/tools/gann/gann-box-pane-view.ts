@@ -3,6 +3,7 @@ import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'f
 
 import { type GannBox, GANN_LEVELS } from './gann-box';
 import { applyStyle, drawLine, drawRect, drawControlPoints, drawDashedLine, drawLabel } from '../../rendering/canvas-utils';
+import { resolveColorWithOpacity } from '../patterns/harmonic-pattern-pane-view';
 
 export class GannBoxPaneView implements IPrimitivePaneView {
   private _renderer: GannBoxPaneRenderer;
@@ -62,8 +63,11 @@ class GannBoxPaneRenderer implements IPrimitivePaneRenderer {
     applyStyle(ctx, this._drawing.style, pixelRatio);
 
     // Draw fill if enabled
-    if (options.filled && this._drawing.style.fillColor) {
-      ctx.fillStyle = this._drawing.style.fillColor;
+    if (options.filled) {
+      const baseFill = this._drawing.style.fillColor && this._drawing.style.fillColor !== 'transparent'
+        ? this._drawing.style.fillColor
+        : (this._drawing.style.lineColor || '#2962FF');
+      ctx.fillStyle = resolveColorWithOpacity(baseFill, this._drawing.style.lineColor || '#2962FF', options.fillOpacity ?? 0.2);
       ctx.fillRect(left * pixelRatio, top * pixelRatio, width * pixelRatio, height * pixelRatio);
     }
 
@@ -78,18 +82,20 @@ class GannBoxPaneRenderer implements IPrimitivePaneRenderer {
       drawDashedLine(ctx, { x: left, y }, { x: right, y }, [3, 3], pixelRatio);
 
       // Level label
-      drawLabel(
-        ctx,
-        `${(level * 100).toFixed(0)}%`,
-        { x: right + 5, y },
-        {
-          font: "10px 'Rubik', sans-serif",
-          textColor: '#787b86',
-          backgroundColor: 'transparent',
-          padding: 2,
-        },
-        pixelRatio
-      );
+      if (options.showLabels !== false) {
+        drawLabel(
+          ctx,
+          `${(level * 100).toFixed(0)}%`,
+          { x: right + 5, y },
+          {
+            font: "10px 'Rubik', sans-serif",
+            textColor: '#787b86',
+            backgroundColor: 'transparent',
+            padding: 2,
+          },
+          pixelRatio
+        );
+      }
     }
 
     // Draw vertical lines with labels
@@ -106,6 +112,20 @@ class GannBoxPaneRenderer implements IPrimitivePaneRenderer {
       drawLine(ctx, { x: left, y: top }, { x: right, y: bottom }, pixelRatio);
       drawLine(ctx, { x: left, y: bottom }, { x: right, y: top }, pixelRatio);
       ctx.globalAlpha = 1;
+    }
+
+    // Draw internal Gann Fan rays (top-left & bottom-left radiating to 0.25/0.5/0.75/1 edges)
+    if (options.showFanLines) {
+      ctx.save();
+      ctx.globalAlpha = 0.45;
+      const fanStops = [0.25, 0.5, 0.75];
+      for (const frac of fanStops) {
+        drawLine(ctx, { x: left, y: bottom }, { x: right, y: bottom - height * frac }, pixelRatio);
+        drawLine(ctx, { x: left, y: bottom }, { x: left + width * frac, y: top }, pixelRatio);
+        drawLine(ctx, { x: left, y: top }, { x: right, y: top + height * frac }, pixelRatio);
+        drawLine(ctx, { x: left, y: top }, { x: left + width * frac, y: bottom }, pixelRatio);
+      }
+      ctx.restore();
     }
 
     // Draw control points if selected

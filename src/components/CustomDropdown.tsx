@@ -1,6 +1,9 @@
-import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useId } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, Check } from 'lucide-react';
+import { announcePanelOpen, subscribeCloseOtherPanels } from '../utils/panelCoordinator';
+import { isLightChrome, subscribeChromeTheme } from '../utils/themeManager';
+import { usePortalContainer } from '../utils/fullscreenPortal';
 
 export interface DropdownOption {
   value: string | number;
@@ -30,45 +33,27 @@ export const CustomDropdown: React.FC<CustomDropdownProps> = ({
   placeholder = 'Select...',
   showCheckmark = true,
   align = 'left',
+  className,
   style
 }) => {
   const [isOpen, setIsOpen] = useState(false);
+  const dropdownPanelId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   const [popoverCoords, setPopoverCoords] = useState<{ top: number; left: number; minWidth: number } | null>(null);
 
-  const [chromeTheme, setChromeTheme] = useState<'light' | 'dark'>(() => {
-    if (typeof document !== 'undefined') {
-      return (document.body.getAttribute('data-chrome-theme') === 'light' ||
-              document.documentElement.getAttribute('data-chrome-theme') === 'light') ? 'light' : 'dark';
-    }
-    return 'dark';
-  });
+  const [chromeTheme, setChromeTheme] = useState<'light' | 'dark'>(() => (isLightChrome() ? 'light' : 'dark'));
 
   useEffect(() => {
-    const handleThemeChange = (e: any) => {
-      setChromeTheme(e.detail?.effective === 'light' ? 'light' : 'dark');
-    };
-    window.addEventListener('chrome-theme-changed', handleThemeChange);
-
-    const checkTheme = () => {
-      const isLightMode = document.body.getAttribute('data-chrome-theme') === 'light' || 
-                          document.documentElement.getAttribute('data-chrome-theme') === 'light';
-      setChromeTheme(isLightMode ? 'light' : 'dark');
-    };
-
-    const observer = new MutationObserver(checkTheme);
-    if (typeof document !== 'undefined') {
-      observer.observe(document.body, { attributes: true, attributeFilter: ['data-chrome-theme', 'class'] });
-      observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-chrome-theme', 'class'] });
-    }
-    return () => {
-      window.removeEventListener('chrome-theme-changed', handleThemeChange);
-      observer.disconnect();
-    };
+    return subscribeChromeTheme((effective) => setChromeTheme(effective));
   }, []);
 
+  useEffect(() => {
+    return subscribeCloseOtherPanels(`custom-dropdown-${dropdownPanelId}`, 'subdropdown', () => setIsOpen(false));
+  }, [dropdownPanelId]);
+
   const isLight = chromeTheme === 'light';
+  const portalContainer = usePortalContainer();
 
   // Normalize options to DropdownOption objects
   const normalizedOptions: DropdownOption[] = options.map((opt) => {
@@ -113,6 +98,7 @@ export const CustomDropdown: React.FC<CustomDropdownProps> = ({
   const handleToggle = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!isOpen) {
+      announcePanelOpen(`custom-dropdown-${dropdownPanelId}`, 'subdropdown');
       const coords = getComputedCoords();
       if (coords) setPopoverCoords(coords);
       setIsOpen(true);
@@ -155,7 +141,7 @@ export const CustomDropdown: React.FC<CustomDropdownProps> = ({
   }, [isOpen, normalizedOptions.length]);
 
   return (
-    <div style={{ position: 'relative', display: 'inline-flex', width: typeof width === 'number' ? `${width}px` : width, ...style }}>
+    <div className={className} style={{ position: 'relative', display: 'inline-flex', width: typeof width === 'number' ? `${width}px` : width, ...style }}>
       {/* Trigger Button */}
       <button
         ref={triggerRef}
@@ -206,7 +192,7 @@ export const CustomDropdown: React.FC<CustomDropdownProps> = ({
       </button>
 
       {/* Popover Dropdown Portal */}
-      {isOpen && popoverCoords && typeof document !== 'undefined' && createPortal(
+      {isOpen && popoverCoords && portalContainer && createPortal(
         <div
           ref={popupRef}
           style={{
@@ -275,7 +261,7 @@ export const CustomDropdown: React.FC<CustomDropdownProps> = ({
             );
           })}
         </div>,
-        document.body
+        portalContainer
       )}
     </div>
   );

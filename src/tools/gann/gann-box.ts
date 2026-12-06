@@ -20,7 +20,9 @@ export interface GannBoxOptions extends DrawingOptions {
   timeLevels?: number[];
   showDiagonals?: boolean;
   showFanLines?: boolean;
+  showLabels?: boolean;
   filled?: boolean;
+  fillOpacity?: number;
 }
 
 /**
@@ -46,7 +48,7 @@ export class GannBox extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<GannBoxOptions> = {}
   ) {
-    const { priceLevels, timeLevels, showDiagonals, filled, ...baseOptions } = options;
+    const { priceLevels, timeLevels, showDiagonals, showFanLines, showLabels, filled, fillOpacity, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._gannOptions = {
@@ -54,7 +56,12 @@ export class GannBox extends Drawing {
       priceLevels: priceLevels ?? GANN_LEVELS,
       timeLevels: timeLevels ?? GANN_LEVELS,
       showDiagonals: showDiagonals ?? true,
+      showFanLines: showFanLines ?? false,
+      showLabels: showLabels ?? true,
       filled: filled ?? false,
+      fillOpacity: typeof fillOpacity === 'number' && Number.isFinite(fillOpacity)
+        ? Math.max(0, Math.min(1, fillOpacity))
+        : 0.2,
     };
   }
 

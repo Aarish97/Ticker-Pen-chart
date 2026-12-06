@@ -126,7 +126,9 @@ export type ChartType =
   | 'area'
   | 'line'
   | 'heikin_ashi'
-  | 'kline';
+  | 'footprint'
+  | 'orderflow'
+  ;
 
 export interface ChartStylesConfig {
   gridShow?: boolean;
@@ -156,6 +158,47 @@ export interface ChartStylesConfig {
   watermarkType?: 'all' | 'none';
   watermarkColor?: string;
   watermarkOpacity?: number;
+  // Volume Footprint settings
+  footprintType?: 'buy_sell' | 'delta' | 'total' | 'ladder';
+  footprintDisplayStyle?: 'profile' | 'cluster';
+  footprintRowSizeMode?: 'auto' | 'manual';
+  footprintAtrLength?: number;
+  footprintTicksPerRow?: number;
+  footprintShowPoc?: boolean;
+  footprintPocColor?: string;
+  footprintShowVa?: boolean;
+  footprintVaPercent?: number;
+  footprintVaColor?: string;
+  footprintShowImbalance?: boolean;
+  footprintImbalancePercent?: number;
+  footprintBuyImbalanceColor?: string;
+  footprintSellImbalanceColor?: string;
+  footprintShowStackedImbalance?: boolean;
+  footprintStackedCount?: number;
+  footprintShowSummary?: boolean;
+  footprintShowSummaryTable?: boolean;
+  footprintShowCandle?: boolean;
+  footprintBuyColor?: string;
+  footprintSellColor?: string;
+  // Order Flow chart settings
+  orderflowImbalanceMode?: 'diagonal' | 'horizontal';
+  orderflowRowSizeMode?: 'auto' | 'manual';
+  orderflowAtrLength?: number;
+  orderflowTicksPerRow?: number;
+  orderflowShowNumbers?: boolean;
+  orderflowShowProfile?: boolean;
+  orderflowShowPoc?: boolean;
+  orderflowPocColor?: string;
+  orderflowShowCandle?: boolean;
+  orderflowShowStackedImbalance?: boolean;
+  orderflowImbalancePercent?: number;
+  orderflowStackedCount?: number;
+  orderflowShowUnfinishedAuction?: boolean;
+  orderflowShowDeltaDivergence?: boolean;
+  orderflowShowCompositeProfile?: boolean;
+  orderflowShowSummaryTable?: boolean;
+  orderflowShowDeltaPercent?: boolean;
+  orderflowShowLegend?: boolean;
   [key: string]: any;
 }
 
@@ -218,21 +261,8 @@ export interface TradingChartProps {
   symbols?: string[];
   /** Whether the chart settings modal is enabled */
   settingsModalEnabled?: boolean;
-  /** Whether the market connection modal is enabled */
-  marketModalEnabled?: boolean;
   /** Callback fired when multi-chart layout changes */
   onLayoutChange?: (layout: string) => void;
-  /** Dual-mode market connection configuration (separate per-market or unified gateway) */
-  marketConnection?: Partial<import('./marketConnection').MarketConnectionSettings>;
-  /** Callback fired when market connection settings change */
-  onMarketConnectionChange?: (settings: import('./marketConnection').MarketConnectionSettings) => void;
-  /** Webhook ingestion configuration */
-  webhookConfig?: {
-    autoPlotSignals?: boolean;
-    format?: import('./marketConnection').WebhookFormat;
-  };
-  /** Callback fired whenever a market webhook is ingested and processed */
-  onWebhook?: (event: import('./marketConnection').WebhookEvent) => void;
 }
 
 export interface TradingChartApi {
@@ -260,20 +290,6 @@ export interface TradingChartApi {
   takeScreenshot: () => Promise<string>;
   /** Get reference to the underlying chart core instance */
   getCoreChart: () => any;
-  /** Market Connection API controller (dual-mode separate vs unified) */
-  marketConnection?: import('./marketConnection').MarketConnectionApi;
-  /** Connect or update a market feed programmatically */
-  connectMarketFeed?: (options: import('./marketConnection').MarketFeedConnectOptions) => Promise<{ success: boolean; message: string; pingMs?: number }>;
-  /** Disconnect a market feed or unified gateway */
-  disconnectMarketFeed?: (market?: import('./marketConnection').MarketCategory | 'unified') => void;
-  /** Ingest an incoming webhook payload with auto format detection */
-  pushWebhook?: (payload: unknown, options?: import('./marketConnection').WebhookPushOptions) => import('./marketConnection').WebhookProcessResult;
-  /** Push a live candle tick into the chart */
-  pushTick?: (tick: CandleData & { symbol: string; market?: import('./marketConnection').MarketCategory }) => void;
-  /** Push historical candle dataset into the chart */
-  pushCandles?: (candles: CandleData[], symbol: string, market?: import('./marketConnection').MarketCategory) => void;
-  /** Open the Market Connections & Webhook settings modal */
-  openMarketConnectionModal?: () => void;
   /** Open the Chart Settings Modal (Candle styling, Scales, Canvas, Shortcuts) */
   openSettingsModal?: () => void;
   /** Toggle drawing sidebar state */

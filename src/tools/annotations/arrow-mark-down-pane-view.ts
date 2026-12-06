@@ -2,7 +2,7 @@ import type { IPrimitivePaneView, IPrimitivePaneRenderer } from 'lightweight-cha
 import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'fancy-canvas';
 
 import type { ArrowMarkDown } from './arrow-mark-down';
-import { drawControlPoints } from '../../rendering/canvas-utils';
+import { drawControlPoints, drawCrispPillLabel, resolveLabelBadgeStyle } from '../../rendering/canvas-utils';
 
 export class ArrowMarkDownPaneView implements IPrimitivePaneView {
   private _renderer: ArrowMarkDownPaneRenderer;
@@ -69,6 +69,19 @@ class ArrowMarkDownPaneRenderer implements IPrimitivePaneRenderer {
     ctx.stroke();
 
     ctx.restore();
+
+    const opts = this._drawing.arrowOptions;
+    const customLabel = opts.showLabel !== false ? (opts.labelText || '').trim() : '';
+    if (customLabel) {
+      const badgeStyle = resolveLabelBadgeStyle(opts, style.lineColor, 'rgba(19, 23, 34, 0.88)', true);
+      drawCrispPillLabel(
+        ctx,
+        customLabel,
+        { x: vertices[0].x, y: vertices[1].y - Math.max(14, (badgeStyle.fontSize ?? 11) + 4) },
+        { ...badgeStyle, align: opts.labelAlign ?? 'center' },
+        pixelRatio
+      );
+    }
 
     // Draw control points if selected
     const state = this._drawing.state;

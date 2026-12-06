@@ -1,5 +1,7 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import catalogData from '../data/emoji_2d_catalog.json';
+import spriteMeta from '../data/emoji_sprite_meta.json';
+import { isLightChrome, subscribeChromeTheme } from '../utils/themeManager';
 import { Search, X, Clock, Smile, User, Cat, Utensils, Trophy, Plane, Lightbulb, Hash, Flag } from 'lucide-react';
 
 export interface Emoji2DItem {
@@ -9,6 +11,12 @@ export interface Emoji2DItem {
   category: string;
   tags?: string[];
   aliases?: string[];
+}
+
+interface IndexedEmoji2DItem extends Emoji2DItem {
+  col: number;
+  row: number;
+  searchHaystack: string;
 }
 
 interface EmojiStickerPickerProps {
@@ -29,11 +37,304 @@ const CATEGORIES = [
   { id: 'Flags', label: 'Flags', icon: Flag },
 ];
 
+const SPRITE_URL = spriteMeta.spriteUrl;
+const SPRITE_COLS = spriteMeta.cols;
+const SPRITE_ROWS = spriteMeta.rows;
+
+const GRID_COLS = 8;
+const TILE_SIZE = 36;
+const ROW_GAP = 4;
+const ROW_HEIGHT = TILE_SIZE + ROW_GAP;
+const GRID_PADDING = 10;
+const OVERSCAN_ROWS = 3;
+
+// Pre-index catalog once at module load for O(1) category switches, O(1) recent lookups, and instant search
+const INDEXED_CATALOG: IndexedEmoji2DItem[] = (catalogData as Emoji2DItem[]).map((item, idx) => {
+  const tags = item.tags?.length ? ` ${item.tags.join(' ')}` : '';
+  const aliases = item.aliases?.length ? ` ${item.aliases.join(' ')}` : '';
+  return {
+    ...item,
+    col: idx % SPRITE_COLS,
+    row: Math.floor(idx / SPRITE_COLS),
+    searchHaystack: `${item.name} ${item.id}${tags}${aliases}`.toLowerCase(),
+  };
+});
+
+const CATEGORY_MAP = new Map<string, IndexedEmoji2DItem[]>();
+const UNIFIED_MAP = new Map<string, IndexedEmoji2DItem>();
+
+for (const item of INDEXED_CATALOG) {
+  let bucket = CATEGORY_MAP.get(item.category);
+  if (!bucket) {
+    bucket = [];
+    CATEGORY_MAP.set(item.category, bucket);
+  }
+  bucket.push(item);
+  if (!UNIFIED_MAP.has(item.unified)) {
+    UNIFIED_MAP.set(item.unified, item);
+  }
+}
+
+type SpriteStatus = 'idle' | 'loading' | 'ready' | 'error';
+let spriteStatus: SpriteStatus = 'idle';
+let retainedSpriteImg: HTMLImageElement | null = null;
+const spriteListeners = new Set<(status: SpriteStatus) => void>();
+
+function notifySpriteStatus(next: SpriteStatus) {
+  spriteStatus = next;
+  spriteListeners.forEach((cb) => cb(next));
+}
+
+/**
+ * Fetches and GPU-decodes the unified Twemoji WebP sprite sheet once so opening
+ * the emoji picker or switching categories requires zero per-icon HTTP requests.
+ */
+export function preloadEmojiSprite(): void {
+  if (typeof window === 'undefined' || typeof Image === 'undefined') return;
+  if (spriteStatus === 'ready' || spriteStatus === 'loading' || spriteStatus === 'error') return;
+
+  spriteStatus = 'loading';
+  const img = new Image();
+  img.decoding = 'async';
+  img.onload = () => {
+    const finishReady = () => notifySpriteStatus('ready');
+    if (typeof img.decode === 'function') {
+      img.decode().then(finishReady, finishReady);
+    } else {
+      finishReady();
+    }
+  };
+  img.onerror = () => notifySpriteStatus('error');
+  img.src = SPRITE_URL;
+  retainedSpriteImg = img;
+}
+
+const EmojiGlyph: React.FC<{
+  item: IndexedEmoji2DItem;
+  size: number;
+  useSpriteFallback: boolean;
+}> = React.memo(({ item, size, useSpriteFallback }) => {
+  if (!useSpriteFallback) {
+    return (
+      <span
+        aria-hidden="true"
+        style={{
+          width: `${size}px`,
+          height: `${size}px`,
+          display: 'block',
+          flexShrink: 0,
+          pointerEvents: 'none',
+          backgroundImage: `url("${SPRITE_URL}")`,
+          backgroundRepeat: 'no-repeat',
+          backgroundSize: `${SPRITE_COLS * size}px ${SPRITE_ROWS * size}px`,
+          backgroundPosition: `-${item.col * size}px -${item.row * size}px`,
+        }}
+      />
+    );
+  }
+
+  return (
+    <img
+      src={`/emojis/twemoji/${item.unified}.svg`}
+      alt={item.name}
+      width={size}
+      height={size}
+      loading="lazy"
+      decoding="async"
+      style={{ width: `${size}px`, height: `${size}px`, pointerEvents: 'none', display: 'block' }}
+    />
+  );
+});
+
+interface VirtualEmojiGridProps {
+  items: IndexedEmoji2DItem[];
+  isLight: boolean;
+  isSearchActive: boolean;
+  useSpriteFallback: boolean;
+  onSelectItem: (item: IndexedEmoji2DItem) => void;
+  onHoverItem: (item: IndexedEmoji2DItem | null) => void;
+}
+
+const VirtualEmojiGrid: React.FC<VirtualEmojiGridProps> = React.memo(
+  ({ items, isLight, isSearchActive, useSpriteFallback, onSelectItem, onHoverItem }) => {
+    const containerRef = useRef<HTMLDivElement>(null);
+    const rafRef = useRef<number | null>(null);
+    const [scrollTop, setScrollTop] = useState(0);
+    const [viewportHeight, setViewportHeight] = useState(332);
+
+    // Reset scroll position when switching categories or changing search filter
+    useEffect(() => {
+      if (containerRef.current) {
+        containerRef.current.scrollTop = 0;
+      }
+      setScrollTop(0);
+    }, [items]);
+
+    useEffect(() => {
+      const el = containerRef.current;
+      if (!el) return;
+      const updateHeight = () => {
+        if (el.clientHeight > 0) setViewportHeight(el.clientHeight);
+      };
+      updateHeight();
+      if (typeof ResizeObserver === 'undefined') return;
+      const ro = new ResizeObserver(updateHeight);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, []);
+
+    useEffect(() => {
+      return () => {
+        if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      };
+    }, []);
+
+    const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+      const nextTop = e.currentTarget.scrollTop;
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        setScrollTop(nextTop);
+      });
+    }, []);
+
+    const totalRows = Math.ceil(items.length / GRID_COLS);
+    const contentHeight = totalRows > 0 ? totalRows * ROW_HEIGHT - ROW_GAP + GRID_PADDING * 2 : 0;
+    const adjustedScroll = Math.max(0, scrollTop - GRID_PADDING);
+    const startRow = Math.max(0, Math.floor(adjustedScroll / ROW_HEIGHT) - OVERSCAN_ROWS);
+    const endRow = Math.min(
+      totalRows - 1,
+      Math.ceil((adjustedScroll + viewportHeight) / ROW_HEIGHT) + OVERSCAN_ROWS
+    );
+
+    const visibleRows: number[] = [];
+    for (let r = startRow; r <= endRow; r++) {
+      visibleRows.push(r);
+    }
+
+    return (
+      <div
+        ref={containerRef}
+        className="emoji-picker-grid-scroll"
+        onScroll={handleScroll}
+        onMouseLeave={() => onHoverItem(null)}
+        style={{
+          flex: 1,
+          overflowY: 'auto',
+          overflowX: 'hidden',
+          position: 'relative',
+          backgroundColor: isLight ? '#ffffff' : 'transparent',
+        }}
+      >
+        {items.length === 0 ? (
+          <div
+            style={{
+              textAlign: 'center',
+              padding: '40px 10px',
+              color: '#787b86',
+              fontSize: '13px',
+            }}
+          >
+            {isSearchActive ? 'No 2D stickers found' : 'No recent items'}
+          </div>
+        ) : (
+          <div style={{ position: 'relative', width: '100%', height: `${contentHeight}px` }}>
+            {visibleRows.map((rowIdx) => {
+              const rowStart = rowIdx * GRID_COLS;
+              const rowItems = items.slice(rowStart, rowStart + GRID_COLS);
+              return (
+                <div
+                  key={rowIdx}
+                  style={{
+                    position: 'absolute',
+                    top: `${GRID_PADDING + rowIdx * ROW_HEIGHT}px`,
+                    left: `${GRID_PADDING}px`,
+                    right: `${GRID_PADDING}px`,
+                    height: `${TILE_SIZE}px`,
+                    display: 'grid',
+                    gridTemplateColumns: `repeat(${GRID_COLS}, 1fr)`,
+                    gap: `${ROW_GAP}px`,
+                  }}
+                >
+                  {rowItems.map((item) => (
+                    <button
+                      key={`${item.category}-${item.unified}-${item.id}`}
+                      type="button"
+                      className="emoji-grid-item"
+                      onClick={() => onSelectItem(item)}
+                      onMouseEnter={() => onHoverItem(item)}
+                      title={item.name}
+                    >
+                      <EmojiGlyph item={item} size={24} useSpriteFallback={useSpriteFallback} />
+                    </button>
+                  ))}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
+);
+
+interface EmojiFooterPreviewProps {
+  isLight: boolean;
+  useSpriteFallback: boolean;
+  subscribeHover: (cb: (item: IndexedEmoji2DItem | null) => void) => () => void;
+}
+
+const EmojiFooterPreview: React.FC<EmojiFooterPreviewProps> = React.memo(
+  ({ isLight, useSpriteFallback, subscribeHover }) => {
+    const [hoveredEmoji, setHoveredEmoji] = useState<IndexedEmoji2DItem | null>(null);
+
+    useEffect(() => {
+      return subscribeHover(setHoveredEmoji);
+    }, [subscribeHover]);
+
+    return (
+      <div
+        style={{
+          height: '38px',
+          flexShrink: 0,
+          borderTop: isLight ? '1px solid #e0e3eb' : '1px solid #2a2e39',
+          backgroundColor: isLight ? '#f8f9fd' : '#191d26',
+          display: 'flex',
+          alignItems: 'center',
+          padding: '0 12px',
+          gap: '8px',
+          fontSize: '12px',
+          color: '#787b86',
+          overflow: 'hidden',
+        }}
+      >
+        {hoveredEmoji ? (
+          <>
+            <EmojiGlyph item={hoveredEmoji} size={20} useSpriteFallback={useSpriteFallback} />
+            <span
+              style={{
+                color: isLight ? '#131722' : '#d1d4dc',
+                fontWeight: 500,
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {hoveredEmoji.name}
+            </span>
+          </>
+        ) : (
+          <span>Select a 2D sticker to place on chart</span>
+        )}
+      </div>
+    );
+  }
+);
+
 export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({ onSelect, onClose }) => {
   const [activeCategory, setActiveCategory] = useState<string>('Smileys & Emotion');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [hoveredEmoji, setHoveredEmoji] = useState<Emoji2DItem | null>(null);
-  const [hoveredCat, setHoveredCat] = useState<string | null>(null);
+  const [useSpriteFallback, setUseSpriteFallback] = useState<boolean>(() => spriteStatus === 'error');
   const [recentUnifieds, setRecentUnifieds] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem('trading_recent_2d_emojis');
@@ -42,82 +343,83 @@ export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({ onSelect
       return [];
     }
   });
+  const [chromeTheme, setChromeTheme] = useState<'light' | 'dark'>(() => (isLightChrome() ? 'light' : 'dark'));
 
-  const [chromeTheme, setChromeTheme] = useState<'light' | 'dark'>(() => {
-    if (typeof document !== 'undefined') {
-      return (document.body.getAttribute('data-chrome-theme') === 'light' ||
-              document.documentElement.getAttribute('data-chrome-theme') === 'light') ? 'light' : 'dark';
-    }
-    return 'dark';
-  });
+  const hoverSubscribersRef = useRef(new Set<(item: IndexedEmoji2DItem | null) => void>());
 
-  useEffect(() => {
-    const handleThemeChange = (e: any) => {
-      setChromeTheme(e.detail?.effective === 'light' ? 'light' : 'dark');
-    };
-    window.addEventListener('chrome-theme-changed', handleThemeChange);
+  const emitHover = useCallback((item: IndexedEmoji2DItem | null) => {
+    hoverSubscribersRef.current.forEach((cb) => cb(item));
+  }, []);
 
-    const checkTheme = () => {
-      const isLightMode = document.body.getAttribute('data-chrome-theme') === 'light' || 
-                          document.documentElement.getAttribute('data-chrome-theme') === 'light';
-      setChromeTheme(isLightMode ? 'light' : 'dark');
-    };
-
-    const observer = new MutationObserver(checkTheme);
-    if (typeof document !== 'undefined') {
-      observer.observe(document.body, { attributes: true, attributeFilter: ['data-chrome-theme', 'class'] });
-      observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-chrome-theme', 'class'] });
-    }
-
+  const subscribeHover = useCallback((cb: (item: IndexedEmoji2DItem | null) => void) => {
+    hoverSubscribersRef.current.add(cb);
     return () => {
-      window.removeEventListener('chrome-theme-changed', handleThemeChange);
-      observer.disconnect();
+      hoverSubscribersRef.current.delete(cb);
     };
   }, []);
 
+  useEffect(() => {
+    preloadEmojiSprite();
+    if (spriteStatus === 'error') {
+      setUseSpriteFallback(true);
+    }
+    const handleSpriteStatus = (next: SpriteStatus) => {
+      if (next === 'error') setUseSpriteFallback(true);
+    };
+    spriteListeners.add(handleSpriteStatus);
+    return () => {
+      spriteListeners.delete(handleSpriteStatus);
+    };
+  }, []);
+
+  useEffect(() => {
+    return subscribeChromeTheme((effective) => setChromeTheme(effective));
+  }, []);
+
   const isLight = chromeTheme === 'light';
-  const catalog = catalogData as Emoji2DItem[];
+  const trimmedQuery = searchQuery.trim().toLowerCase();
 
   const filteredList = useMemo(() => {
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
-      return catalog.filter(item => 
-        item.name.toLowerCase().includes(q) ||
-        item.id.toLowerCase().includes(q) ||
-        (item.tags && item.tags.some(t => t.toLowerCase().includes(q))) ||
-        (item.aliases && item.aliases.some(a => a.toLowerCase().includes(q)))
-      );
+    if (trimmedQuery) {
+      return INDEXED_CATALOG.filter((item) => item.searchHaystack.includes(trimmedQuery));
     }
 
     if (activeCategory === 'recent') {
-      const recents: Emoji2DItem[] = [];
+      const recents: IndexedEmoji2DItem[] = [];
       for (const u of recentUnifieds) {
-        const found = catalog.find(item => item.unified === u);
+        const found = UNIFIED_MAP.get(u);
         if (found) recents.push(found);
       }
       return recents;
     }
 
-    return catalog.filter(item => item.category === activeCategory);
-  }, [catalog, activeCategory, searchQuery, recentUnifieds]);
+    return CATEGORY_MAP.get(activeCategory) ?? [];
+  }, [activeCategory, trimmedQuery, recentUnifieds]);
 
-  const handleEmojiClick = (item: Emoji2DItem) => {
-    const updated = [item.unified, ...recentUnifieds.filter(u => u !== item.unified)].slice(0, 40);
-    setRecentUnifieds(updated);
-    try {
-      localStorage.setItem('trading_recent_2d_emojis', JSON.stringify(updated));
-    } catch {}
+  const handleEmojiClick = useCallback(
+    (item: IndexedEmoji2DItem) => {
+      const updated = [item.unified, ...recentUnifieds.filter((u) => u !== item.unified)].slice(0, 40);
+      setRecentUnifieds(updated);
+      try {
+        localStorage.setItem('trading_recent_2d_emojis', JSON.stringify(updated));
+      } catch {}
 
-    onSelect({
-      id: item.id,
-      name: item.name,
-      unified: item.unified
-    });
-  };
+      onSelect({
+        id: item.id,
+        name: item.name,
+        unified: item.unified,
+      });
+    },
+    [recentUnifieds, onSelect]
+  );
+
+  // Keep reference live in module scope to preserve decoded GPU texture across reopens
+  void retainedSpriteImg;
 
   return (
     <div
       className="custom-emoji-picker-container"
+      data-light={isLight ? 'true' : undefined}
       style={{
         width: '350px',
         maxWidth: '90vw',
@@ -133,7 +435,7 @@ export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({ onSelect
         userSelect: 'none',
         fontFamily: "'Rubik', sans-serif",
         color: isLight ? '#131722' : '#d1d4dc',
-        boxSizing: 'border-box'
+        boxSizing: 'border-box',
       }}
       onClick={(e) => e.stopPropagation()}
     >
@@ -145,15 +447,27 @@ export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({ onSelect
           display: 'flex',
           flexDirection: 'column',
           gap: '8px',
-          backgroundColor: isLight ? '#f8f9fd' : '#191d26'
+          backgroundColor: isLight ? '#f8f9fd' : '#191d26',
+          flexShrink: 0,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ fontSize: '13px', fontWeight: 600, color: isLight ? '#131722' : '#f0f3fa', display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <div
+            style={{
+              fontSize: '13px',
+              fontWeight: 600,
+              color: isLight ? '#131722' : '#f0f3fa',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+            }}
+          >
             <span>2D Emojis & Stickers</span>
           </div>
           {onClose && (
             <button
+              type="button"
+              className="emoji-picker-close-btn"
               onClick={onClose}
               style={{
                 background: 'transparent',
@@ -164,10 +478,8 @@ export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({ onSelect
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                borderRadius: '4px'
+                borderRadius: '4px',
               }}
-              onMouseEnter={(e) => e.currentTarget.style.color = isLight ? '#131722' : '#f0f3fa'}
-              onMouseLeave={(e) => e.currentTarget.style.color = '#787b86'}
             >
               <X size={16} />
             </button>
@@ -175,16 +487,11 @@ export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({ onSelect
         </div>
 
         {/* Search Bar */}
-        <div
-          style={{
-            position: 'relative',
-            display: 'flex',
-            alignItems: 'center'
-          }}
-        >
+        <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
           <Search size={14} style={{ position: 'absolute', left: '10px', color: '#787b86', pointerEvents: 'none' }} />
           <input
             type="text"
+            className="emoji-picker-search-input"
             placeholder="Search 2D stickers..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -198,13 +505,12 @@ export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({ onSelect
               color: isLight ? '#131722' : '#d1d4dc',
               fontSize: '12px',
               outline: 'none',
-              transition: 'border-color 0.15s'
+              transition: 'border-color 0.15s',
             }}
-            onFocus={(e) => e.currentTarget.style.borderColor = '#2962ff'}
-            onBlur={(e) => e.currentTarget.style.borderColor = isLight ? '#e0e3eb' : '#2a2e39'}
           />
           {searchQuery && (
             <button
+              type="button"
               onClick={() => setSearchQuery('')}
               style={{
                 position: 'absolute',
@@ -216,7 +522,7 @@ export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({ onSelect
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                padding: 0
+                padding: 0,
               }}
             >
               <X size={13} />
@@ -226,7 +532,7 @@ export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({ onSelect
       </div>
 
       {/* Category Tabs Bar */}
-      {!searchQuery && (
+      {!trimmedQuery && (
         <div
           style={{
             display: 'flex',
@@ -236,34 +542,20 @@ export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({ onSelect
             backgroundColor: isLight ? '#f8f9fd' : '#191d26',
             borderBottom: isLight ? '1px solid #e0e3eb' : '1px solid #2a2e39',
             overflowX: 'auto',
-            scrollbarWidth: 'none'
+            scrollbarWidth: 'none',
+            flexShrink: 0,
           }}
         >
           {CATEGORIES.map((cat) => {
             const IconComp = cat.icon;
             const isActive = activeCategory === cat.id;
-            const isCatHovered = hoveredCat === cat.id;
             return (
               <button
                 key={cat.id}
+                type="button"
+                className={`emoji-cat-btn${isActive ? ' is-active' : ''}`}
                 onClick={() => setActiveCategory(cat.id)}
-                onMouseEnter={() => setHoveredCat(cat.id)}
-                onMouseLeave={() => setHoveredCat(null)}
                 title={cat.label}
-                style={{
-                  minWidth: '28px',
-                  height: '28px',
-                  padding: '0 4px',
-                  background: isActive ? 'rgba(41, 98, 255, 0.15)' : (isCatHovered ? (isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.06)') : 'transparent'),
-                  border: 'none',
-                  borderRadius: '4px',
-                  color: isActive ? '#2962ff' : (isCatHovered ? (isLight ? '#131722' : '#ffffff') : '#787b86'),
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  transition: 'all 0.15s ease'
-                }}
               >
                 <IconComp size={15} />
               </button>
@@ -272,115 +564,22 @@ export const EmojiStickerPicker: React.FC<EmojiStickerPickerProps> = ({ onSelect
         </div>
       )}
 
-      {/* Emoji Grid */}
-      <div
-        style={{
-          flex: 1,
-          overflowY: 'auto',
-          padding: '10px',
-          display: 'grid',
-          gridTemplateColumns: 'repeat(8, 1fr)',
-          gap: '4px',
-          alignContent: 'start',
-          backgroundColor: isLight ? '#ffffff' : 'transparent'
-        }}
-      >
-        {filteredList.length === 0 ? (
-          <div
-            style={{
-              gridColumn: '1 / -1',
-              textAlign: 'center',
-              padding: '40px 10px',
-              color: '#787b86',
-              fontSize: '13px'
-            }}
-          >
-            {searchQuery ? 'No 2D stickers found' : 'No recent items'}
-          </div>
-        ) : (
-          filteredList.map((item) => (
-            <button
-              key={`${item.category}-${item.unified}-${item.id}`}
-              onClick={() => handleEmojiClick(item)}
-              title={item.name}
-              style={{
-                width: '36px',
-                height: '36px',
-                background: 'transparent',
-                border: 'none',
-                borderRadius: '6px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                cursor: 'pointer',
-                padding: '4px',
-                transition: 'background-color 0.12s, transform 0.12s'
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.backgroundColor = isLight ? '#f0f3fa' : 'rgba(255, 255, 255, 0.08)';
-                e.currentTarget.style.transform = 'scale(1.15)';
-                setHoveredEmoji(item);
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.backgroundColor = 'transparent';
-                e.currentTarget.style.transform = 'scale(1)';
-                setHoveredEmoji(null);
-              }}
-            >
-              <img
-                src={`/emojis/twemoji/${item.unified}.svg`}
-                alt={item.name}
-                style={{
-                  width: '24px',
-                  height: '24px',
-                  pointerEvents: 'none'
-                }}
-                onError={(e) => {
-                  const target = e.currentTarget;
-                  if (!target.src.includes('-fe0f')) {
-                    target.src = `/emojis/twemoji/${item.unified}-fe0f.svg`;
-                  } else {
-                    if (target.parentElement) {
-                      target.parentElement.style.display = 'none';
-                    }
-                  }
-                }}
-              />
-            </button>
-          ))
-        )}
-      </div>
+      {/* Virtualized Emoji Grid */}
+      <VirtualEmojiGrid
+        items={filteredList}
+        isLight={isLight}
+        isSearchActive={Boolean(trimmedQuery)}
+        useSpriteFallback={useSpriteFallback}
+        onSelectItem={handleEmojiClick}
+        onHoverItem={emitHover}
+      />
 
-      {/* Footer Preview Bar */}
-      <div
-        style={{
-          height: '38px',
-          borderTop: isLight ? '1px solid #e0e3eb' : '1px solid #2a2e39',
-          backgroundColor: isLight ? '#f8f9fd' : '#191d26',
-          display: 'flex',
-          alignItems: 'center',
-          padding: '0 12px',
-          gap: '8px',
-          fontSize: '12px',
-          color: '#787b86',
-          overflow: 'hidden'
-        }}
-      >
-        {hoveredEmoji ? (
-          <>
-            <img
-              src={`/emojis/twemoji/${hoveredEmoji.unified}.svg`}
-              alt=""
-              style={{ width: '20px', height: '20px' }}
-            />
-            <span style={{ color: isLight ? '#131722' : '#d1d4dc', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {hoveredEmoji.name}
-            </span>
-          </>
-        ) : (
-          <span>Select a 2D sticker to place on chart</span>
-        )}
-      </div>
+      {/* Isolated Footer Preview Bar */}
+      <EmojiFooterPreview
+        isLight={isLight}
+        useSpriteFallback={useSpriteFallback}
+        subscribeHover={subscribeHover}
+      />
     </div>
   );
 };

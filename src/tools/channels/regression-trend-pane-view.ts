@@ -145,7 +145,7 @@ class RegressionTrendPaneRenderer implements IPrimitivePaneRenderer {
     ctx.restore();
 
     // Draw middle line (regression line) - fixed original dashed style in ash color
-    {
+    if (options.showMiddleLine !== false) {
       ctx.save();
       ctx.strokeStyle = '#787B86';
       ctx.lineWidth = 1 * pixelRatio;

@@ -14,6 +14,11 @@ export interface TrendLineOptions extends DrawingOptions {
   showPriceChange?: boolean;
   showPercentChange?: boolean;
   showBars?: boolean;
+  showMiddlePoint?: boolean;
+  showLabel?: boolean;
+  labelText?: string;
+  leftArrow?: boolean;
+  rightArrow?: boolean;
 }
 
 /**
@@ -39,7 +44,19 @@ export class TrendLine extends BaseLine {
     style: Partial<DrawingStyle> = {},
     options: Partial<TrendLineOptions> = {}
   ) {
-    const { showAngle, showPriceChange, showPercentChange, showBars, ...baseOptions } = options;
+    const {
+      showAngle,
+      showPriceChange,
+      showPercentChange,
+      showBars,
+      showMiddlePoint,
+      showLabel,
+      labelText,
+      leftArrow,
+      rightArrow,
+      ...baseOptions
+    } = options;
+    delete (baseOptions as Record<string, unknown>).showDistance;
 
     super(id, anchors, style, baseOptions);
 
@@ -49,6 +66,11 @@ export class TrendLine extends BaseLine {
       showPriceChange: showPriceChange ?? false,
       showPercentChange: showPercentChange ?? false,
       showBars: showBars ?? false,
+      showMiddlePoint: showMiddlePoint ?? false,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
+      leftArrow: leftArrow ?? false,
+      rightArrow: rightArrow ?? false,
     };
   }
 

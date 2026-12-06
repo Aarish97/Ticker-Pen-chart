@@ -10,6 +10,11 @@ import { EllipsePaneView } from './ellipse-pane-view';
  */
 export interface EllipseOptions extends DrawingOptions {
   filled?: boolean;
+  fillOpacity?: number;
+  showCenterPoint?: boolean;
+  showDimensions?: boolean;
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -34,12 +39,17 @@ export class Ellipse extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<EllipseOptions> = {}
   ) {
-    const { filled, ...baseOptions } = options;
+    const { filled, fillOpacity, showCenterPoint, showDimensions, showLabel, labelText, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._ellipseOptions = {
       ...this._options,
       filled: filled ?? true,
+      fillOpacity: fillOpacity ?? 0.2,
+      showCenterPoint: showCenterPoint ?? false,
+      showDimensions: showDimensions ?? false,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

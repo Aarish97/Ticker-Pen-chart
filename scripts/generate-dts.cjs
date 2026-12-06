@@ -6,18 +6,11 @@ if (!fs.existsSync(distDir)) {
   fs.mkdirSync(distDir, { recursive: true });
 }
 
-// Read and strip imports from chart.ts and marketConnection.ts
+// Read and strip imports from chart.ts
 let chartTs = fs.readFileSync(path.resolve(__dirname, '../src/types/chart.ts'), 'utf8');
 chartTs = chartTs.replace(/import\s+type\s+\{[^}]*\}\s+from\s+['"][^'"]*['"];?\r?\n?/g, '');
 chartTs = chartTs.replace(/import\s+\{[^}]*\}\s+from\s+['"][^'"]*['"];?\r?\n?/g, '');
 chartTs = chartTs.replace(/import\s+['"][^'"]*['"];?\r?\n?/g, '');
-// replace import('./marketConnection') references
-chartTs = chartTs.replace(/import\(['"]\.\/marketConnection['"]\)\.([A-Za-z0-9_]+)/g, '$1');
-
-let marketTs = fs.readFileSync(path.resolve(__dirname, '../src/types/marketConnection.ts'), 'utf8');
-marketTs = marketTs.replace(/import\s+type\s+\{[^}]*\}\s+from\s+['"][^'"]*['"];?\r?\n?/g, '');
-marketTs = marketTs.replace(/import\s+\{[^}]*\}\s+from\s+['"][^'"]*['"];?\r?\n?/g, '');
-marketTs = marketTs.replace(/import\s+['"][^'"]*['"];?\r?\n?/g, '');
 
 const dtsContent = `/**
  * trading-chart TypeScript Type Declarations
@@ -42,8 +35,6 @@ export interface TickerPenSymbolInfo {
 }
 
 ${chartTs}
-
-${marketTs}
 
 // ─── Component Declarations ───
 
@@ -76,18 +67,6 @@ export interface ChartSettingsModalProps {
   [key: string]: any;
 }
 export declare const ChartSettingsModal: FC<ChartSettingsModalProps>;
-
-/**
- * Standalone Market Connection & Webhook Modal
- */
-export interface MarketConnectionModalProps {
-  isOpen?: boolean;
-  onClose?: () => void;
-  activeMarket?: string;
-  onSelectMarket?: (market: string) => void;
-  [key: string]: any;
-}
-export declare const MarketConnectionModal: FC<MarketConnectionModalProps>;
 
 /**
  * Internal Chart Core Widget

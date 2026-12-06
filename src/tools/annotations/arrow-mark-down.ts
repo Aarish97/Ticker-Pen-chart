@@ -10,6 +10,8 @@ import { ArrowMarkDownPaneView } from './arrow-mark-down-pane-view';
  */
 export interface ArrowMarkDownOptions extends DrawingOptions {
   size?: number;
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -35,7 +37,7 @@ export class ArrowMarkDown extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<ArrowMarkDownOptions> = {}
   ) {
-    const { size, ...baseOptions } = options;
+    const { size, showLabel, labelText, ...baseOptions } = options;
 
     // Default to red for bearish
     const defaultStyle: Partial<DrawingStyle> = {
@@ -48,6 +50,8 @@ export class ArrowMarkDown extends Drawing {
     this._arrowOptions = {
       ...this._options,
       size: size ?? 16,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

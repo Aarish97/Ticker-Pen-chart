@@ -12,6 +12,8 @@ export interface PolylineOptions extends DrawingOptions {
   showVertices?: boolean;
   vertexRadius?: number;
   closed?: boolean;
+  filled?: boolean;
+  fillOpacity?: number;
 }
 
 /**
@@ -36,7 +38,7 @@ export class Polyline extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<PolylineOptions> = {}
   ) {
-    const { showVertices, vertexRadius, closed, __polylineClosed, ...baseOptions } = options as any;
+    const { showVertices, vertexRadius, closed, filled, fillOpacity, __polylineClosed, ...baseOptions } = options as any;
     super(id, anchors, style, baseOptions);
 
     this._polylineOptions = {
@@ -44,6 +46,8 @@ export class Polyline extends Drawing {
       showVertices: showVertices ?? true,
       vertexRadius: vertexRadius ?? 4,
       closed: closed ?? __polylineClosed ?? false,
+      filled: filled ?? true,
+      fillOpacity: fillOpacity ?? 0.2,
     };
   }
 

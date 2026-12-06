@@ -2,7 +2,8 @@ import type { IPrimitivePaneView, IPrimitivePaneRenderer } from 'lightweight-cha
 import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'fancy-canvas';
 
 import type { DateRange } from './date-range';
-import { applyStyle, drawLine, drawControlPoints, drawText, getDashPattern } from '../../rendering/canvas-utils';
+import { applyStyle, drawLine, drawControlPoints, drawCrispMultiLineCard, getDashPattern } from '../../rendering/canvas-utils';
+import { resolveColorWithOpacity } from '../patterns/harmonic-pattern-pane-view';
 
 function formatDuration(startTime: any, endTime: any, days: number): string {
   let ms = 0;
@@ -109,9 +110,15 @@ class DateRangePaneRenderer implements IPrimitivePaneRenderer {
 
     if (!p1 || !p2) return;
 
+    const opts = this._drawing.dateRangeOptions;
     const info = this._drawing.getDateRangeInfo();
-    const lineColor = '#2962ff';
-    const fillColor = 'rgba(41, 98, 255, 0.18)';
+    const lineColor = this._drawing.style.lineColor && this._drawing.style.lineColor !== 'transparent'
+      ? this._drawing.style.lineColor
+      : '#2962ff';
+    const fillOpacity = typeof opts.fillOpacity === 'number' ? opts.fillOpacity : 0.18;
+    const fillBase = this._drawing.style.fillColor && this._drawing.style.fillColor !== 'transparent'
+      ? this._drawing.style.fillColor
+      : lineColor;
 
     const left = Math.min(p1.x, p2.x);
     const right = Math.max(p1.x, p2.x);
@@ -129,12 +136,14 @@ class DateRangePaneRenderer implements IPrimitivePaneRenderer {
     const centerX = (left + right) / 2;
 
     // 1. Draw filled shaded background band
-    ctx.fillStyle = fillColor;
-    ctx.fillRect(left * pixelRatio, top * pixelRatio, width * pixelRatio, height * pixelRatio);
+    if (opts.filled !== false) {
+      ctx.fillStyle = resolveColorWithOpacity(fillBase, '#2962ff', fillOpacity);
+      ctx.fillRect(left * pixelRatio, top * pixelRatio, width * pixelRatio, height * pixelRatio);
+    }
 
     // 2. Draw left and right vertical border lines + Center horizontal line with dashed styling
     ctx.strokeStyle = lineColor;
-    ctx.lineWidth = 1 * pixelRatio;
+    ctx.lineWidth = Math.max(1, this._drawing.style.lineWidth || 1) * pixelRatio;
     ctx.setLineDash([4 * pixelRatio, 4 * pixelRatio]);
 
     // Left vertical border line
@@ -235,50 +244,29 @@ class DateRangePaneRenderer implements IPrimitivePaneRenderer {
       }
     } catch (e) {}
 
-    // 7. Dark Tooltip Card below bottom line
+    // 7. Tooltip Card below bottom line (honors Outer Box, Fill, Outline, Text & Font styles)
     const durationStr = formatDuration(info.startTime, info.endTime, info.days);
-    const line1 = `${barCount} ${barCount === 1 ? 'bar' : 'bars'}, ${durationStr}`;
+    const customLbl = opts.showLabel !== false ? (opts.labelText || '').trim() : '';
+    const line1Parts: string[] = [];
+    if (customLbl) line1Parts.push(customLbl);
+    if (opts.showBars !== false) line1Parts.push(`${barCount} ${barCount === 1 ? 'bar' : 'bars'}`);
+    if (opts.showDays !== false) line1Parts.push(durationStr);
+    const line1 = line1Parts.join(', ');
     const volStr = formatVolume(totalVolume);
     const line2 = `Vol ${volStr}`;
+    const cardLines = line1 ? [line1, line2] : [line2];
 
-    const fontSize1 = 12;
-    const fontSize2 = 11;
-    ctx.font = `600 ${fontSize1 * pixelRatio}px 'Rubik', sans-serif`;
-    const w1 = ctx.measureText(line1).width / pixelRatio;
-    ctx.font = `400 ${fontSize2 * pixelRatio}px 'Rubik', sans-serif`;
-    const w2 = ctx.measureText(line2).width / pixelRatio;
-
-    const maxTextWidth = Math.max(w1, w2);
-    const paddingX = 14;
-    const cardWidth = maxTextWidth + paddingX * 2;
-    const cardHeight = 36;
-
-    const cardX = centerX - cardWidth / 2;
-    let cardY = bottom + 10;
-    if (cardY + cardHeight > viewport.height - 10) {
-      cardY = top - cardHeight - 10;
-    }
-
-    const cX = cardX * pixelRatio;
-    const cY = cardY * pixelRatio;
-    const cW = cardWidth * pixelRatio;
-    const cH = cardHeight * pixelRatio;
-
-    // Background Card
-    ctx.fillStyle = '#1e222d';
-    drawRoundedRect(ctx, cX, cY, cW, cH, 6 * pixelRatio);
-    ctx.fill();
-
-    // Text inside Card
-    ctx.fillStyle = '#ffffff';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-
-    ctx.font = `600 ${fontSize1 * pixelRatio}px 'Rubik', sans-serif`;
-    ctx.fillText(line1, centerX * pixelRatio, (cardY + 11) * pixelRatio);
-
-    ctx.font = `400 ${fontSize2 * pixelRatio}px 'Rubik', sans-serif`;
-    ctx.fillText(line2, centerX * pixelRatio, (cardY + 26) * pixelRatio);
+    const effFontSz = opts.labelFontSize ?? 12;
+    const estH = cardLines.length * (effFontSz + 4) + 12;
+    const anchorCardY = bottom + 10 + estH > viewport.height - 10 ? top - 10 - estH / 2 : bottom + 10 + estH / 2;
+    drawCrispMultiLineCard(
+      ctx,
+      cardLines,
+      { x: centerX, y: anchorCardY },
+      opts,
+      { bg: '#1e222d', text: '#ffffff', fontSize: 12, padX: 14, padY: 6, radius: 6, align: 'center' },
+      pixelRatio
+    );
 
     // Control points when selected/editing
     const state = this._drawing.state;

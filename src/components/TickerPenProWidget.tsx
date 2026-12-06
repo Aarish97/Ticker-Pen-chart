@@ -1,17 +1,54 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { sidebarIcons, getSidebarIconSvgString, LockbtnIcon, UnlockbtnIcon, DeletebtnIcon } from './SidebarIcons';
-import { GripVertical, ChevronDown, ChevronUp, ChevronsUp, ChevronsDown, Check, Copy, Layers, Eye } from 'lucide-react';
+import { GripVertical, ChevronDown, ChevronUp, ChevronsUp, ChevronsDown, Check, Copy, Layers, Eye, AlarmClockPlus } from 'lucide-react';
 import { TickerPenPro, loadLocales, type SymbolInfo, type Period, type DatafeedSubscribeCallback, type Datafeed } from '@tickerpen/pro';
 import { dispose, registerIndicator, registerOverlay, utils, registerYAxis, registerXAxis } from 'tickerpen';
 import { saveCandlesToIndexedDB } from '../utils/candleIndexedDB';
 import { saveDrawingsToIndexedDB, getDrawingsFromIndexedDB, timestampToDataIndex } from '../utils/drawingIndexedDB';
-import { getSavedChromeThemeMode, setChromeThemeMode, getEffectiveChromeTheme, type ChromeThemeMode } from '../utils/themeManager';
+import { getSavedChromeThemeMode, setChromeThemeMode, getEffectiveChromeTheme, isLightChrome, subscribeChromeTheme, type ChromeThemeMode } from '../utils/themeManager';
+import { announcePanelOpen, subscribeCloseOtherPanels } from '../utils/panelCoordinator';
+import { isShortcutRecording } from '../utils/shortcutManager';
+import {
+  ensureMountedInPortalHost,
+  getFullscreenElement,
+  getPortalContainer,
+  resolveFullscreenTarget,
+  toggleElementFullscreen,
+  usePortalContainer,
+} from '../utils/fullscreenPortal';
 import { isColorTransparent } from './ColorStylePicker';
-import { marketDatafeedManager } from '../datafeed/MarketDatafeedManager';
-import type { MarketCategory } from '../types/marketConnection';
-import MarketConnectionModal from './MarketConnectionModal';
 import { getGlobalActiveDragAnchor } from '../rendering/canvas-utils';
+import ReplayControlsBar from './ReplayControlsBar';
+import QuickOrderButtons from './QuickOrderButtons';
+import {
+  type ReplayStatus,
+  formatReplayTimestamp,
+  getReplayIntervalMs,
+  getPeriodDurationMs,
+  mergeAndSortReplayBars,
+  findBarIndexAtOrBeforeTimestamp,
+  getReplayPaneMetrics,
+  resolveReplayBarAtPixelX,
+} from '../utils/replayHelpers';
+import {
+  getSavedChartType,
+  getSavedHollowCandleType,
+  saveChartType,
+  dispatchChartTypeChanged,
+  type ChartTypeChangedDetail,
+} from '../utils/chartTypeStorage';
+import { buildLayoutIconSvg } from '../utils/layoutPresets';
+import {
+  getLayoutSyncState,
+  subscribeLayoutSync,
+  type LayoutSyncState,
+  type LayoutSyncPeriodDetail,
+  type LayoutSyncCrosshairDetail,
+  type LayoutSyncViewportDetail,
+  type LayoutSyncIndicatorDetail,
+  type IndicatorSnapshotEntry,
+} from '../utils/layoutSyncManager';
 export interface TickerPenData {
   timestamp: number;
   open: number;
@@ -29,8 +66,56 @@ export interface TickerPenData {
   [key: string]: any;
 }
 
-// ─── Heikin-Ashi Candle Calculations ───
-export function transformToHeikinAshi(rawData: TickerPenData[]): TickerPenData[] {
+// â”€â”€â”€ Heikin-Ashi Candle Calculations â”€â”€â”€
+export interface ChartTypeViewportDefaults {
+  barSpace: number;
+  rightOffsetBars: number;
+}
+
+/** Resolve default horizontal bar spacing and right-edge offset in bars for a given chart type. */
+function getChartTypeViewportDefaults(chartType: string, marginRightSetting?: number): ChartTypeViewportDefaults {
+  const rawMargin = Number.isFinite(Number(marginRightSetting)) ? Math.max(0, Number(marginRightSetting)) : 10;
+  const referencePx = rawMargin * 6;
+  switch (chartType) {
+    case 'orderflow': {
+      const barSpace = 84;
+      const rightOffsetBars = rawMargin <= 0 ? 0 : Math.max(1.2, Math.min(3, Number((referencePx / barSpace).toFixed(2))));
+      return { barSpace, rightOffsetBars };
+    }
+    case 'footprint': {
+      const barSpace = 64;
+      const rightOffsetBars = rawMargin <= 0 ? 0 : Math.max(1.2, Math.min(3, Number((referencePx / barSpace).toFixed(2))));
+      return { barSpace, rightOffsetBars };
+    }
+    case 'candle_stroke':
+    case 'candle_up_stroke':
+    case 'candle_down_stroke':
+    case 'ohlc': {
+      const barSpace = 8;
+      const rightOffsetBars = rawMargin <= 0 ? 0 : Number((referencePx / barSpace).toFixed(2));
+      return { barSpace, rightOffsetBars };
+    }
+    case 'line':
+    case 'area':
+    case 'baseline': {
+      const barSpace = 5;
+      const rightOffsetBars = rawMargin <= 0 ? 0 : Number((referencePx / barSpace).toFixed(2));
+      return { barSpace, rightOffsetBars };
+    }
+    case 'kagi':
+    case 'point_figure':
+    case 'volume_profile':
+    case 'market_profile': {
+      const barSpace = 12;
+      const rightOffsetBars = rawMargin <= 0 ? 0 : Number((referencePx / barSpace).toFixed(2));
+      return { barSpace, rightOffsetBars };
+    }
+    default:
+      return { barSpace: 6, rightOffsetBars: rawMargin };
+  }
+}
+
+function transformToHeikinAshi(rawData: TickerPenData[]): TickerPenData[] {
   if (!rawData || !Array.isArray(rawData) || rawData.length === 0) {
     return [];
   }
@@ -79,7 +164,7 @@ export function transformToHeikinAshi(rawData: TickerPenData[]): TickerPenData[]
   return haData;
 }
 
-export function calculateHeikinAshiTick(
+function calculateHeikinAshiTick(
   tick: TickerPenData,
   rawHistory: TickerPenData[]
 ): TickerPenData {
@@ -161,7 +246,7 @@ export function calculateHeikinAshiTick(
 }
 
 import { futureTimeScaleOverlay, tickerPenOverlays, registerTickerPenDrawingAdapter, checkAndClosePolyline, dispatchOverlaySettings } from '../ticker-pen-adapter-bridge';
-import { registerTALibIndicators } from '../core';
+import { registerTALibIndicators, registerTrendChannelIndicators, registerVolumeStructureIndicators, formatCompactVolume, registerOscillatorIndicators, registerPivotPointsStandard, DEFAULT_PIVOT_SETTINGS, PIVOT_LEVELS, type PivotPointsSettings, registerAutoFibRetracement, DEFAULT_AUTO_FIB_SETTINGS, AUTO_FIB_VALUES, type AutoFibSettings, registerSupportResistanceChannels, DEFAULT_SR_SETTINGS, type SupportResistanceSettings, registerVolumeFootprint, registerOrderFlow, setVolumeFootprintIntrabars, mergeVolumeFootprintIntrabars, invalidateVolumeFootprintAutoRowSize, startVolumeFootprintTradeCapture, addVolumeFootprintTrade, markVolumeFootprintTradeGap, buildVolumeFootprintChartKey, getVolumeFootprintBarSummary } from '../core';
 import ColorPicker from './ColorPicker';
 import ColorStylePicker from './ColorStylePicker';
 import CustomDropdown from './CustomDropdown';
@@ -181,7 +266,16 @@ import {
 } from '../constants/drawingLevels';
 import { TableToolbarAndModal } from './TableToolbarAndModal';
 import { DrawingDragToolbar } from './DrawingDragToolbar';
+import TransparencySliderBar from './TransparencySliderBar';
 import TradingPositionOverlay from './TradingPositionOverlay';
+import { AlertModal } from './AlertModal';
+import { AlertsDrawer } from './AlertsDrawer';
+import { ChartAlertsOverlay } from './ChartAlertsOverlay';
+import { OrderFlowInteractiveOverlay } from './OrderFlowInteractiveOverlay';
+import type { OrderFlowLegendToggleKey } from '../core';
+import { evaluatePriceAlerts, handleDrawingOverlayRemoved, subscribeAlerts, type PriceAlert, type AlertDrawingRef, type AlertIndicatorRef } from '../utils/alertManager';
+import { ToolbarAlertButton } from './ToolbarAlertButton';
+import { useWheelNumberStep } from '../utils/useWheelNumberStep';
 import type { ChartPosition, ChartExecution } from '../types/chart';
 
 const builtInMapping: Record<string, string> = {
@@ -207,6 +301,14 @@ const builtInMapping: Record<string, string> = {
 // can now select the ported tools by their original names.
 registerTickerPenDrawingAdapter();
 registerTALibIndicators();
+registerTrendChannelIndicators();
+registerVolumeStructureIndicators();
+registerOscillatorIndicators();
+registerPivotPointsStandard();
+registerAutoFibRetracement();
+registerSupportResistanceChannels();
+registerVolumeFootprint();
+registerOrderFlow();
 tickerPenOverlays.forEach((overlay) => {
   registerOverlay(overlay);
   const builtInName = builtInMapping[overlay.name];
@@ -219,40 +321,40 @@ tickerPenOverlays.forEach((overlay) => {
 });
 registerOverlay(futureTimeScaleOverlay);
 
-// ─── Currency Conversion System ───
+// â”€â”€â”€ Currency Conversion System â”€â”€â”€
 const CURRENCY_SYMBOLS: Record<string, string> = {
-  USD: '$', EUR: '€', GBP: '£', JPY: '¥', INR: '₹', AUD: 'A$', CAD: 'C$', CHF: 'Fr', CNY: '¥', BTC: '₿', ETH: 'Ξ', USDT: '$',
-  AED: 'د.إ', AFN: '؋', ALL: 'L', AMD: '֏', ANG: 'ƒ', AOA: 'Kz', ARS: '$', AWG: 'ƒ', AZN: '₼', BAM: 'KM', BBD: '$',
-  BDT: '৳', BGN: 'лв', BHD: '.د.ب', BIF: 'FBu', BMD: '$', BND: '$', BOB: '$b', BRL: 'R$', BSD: '$', BTN: 'Nu.',
-  BWP: 'P', BYN: 'Br', BZD: 'BZ$', CDF: 'FC', CLP: '$', COP: '$', CRC: '₡', CUP: '₱', CVE: '$', CZK: 'Kč',
-  DJF: 'Fdj', DKK: 'kr', DOP: 'RD$', DZD: 'دج', EGP: '£', ERN: 'Nfk', ETB: 'Br', FJD: '$', FKP: '£', GEL: '₾',
-  GGP: '£', GHS: 'GH₵', GIP: '£', GMD: 'D', GNF: 'FG', GTQ: 'Q', GYD: '$', HKD: 'HK$', HNL: 'L', HRK: 'kn',
-  HTG: 'G', HUF: 'Ft', IDR: 'Rp', ILS: '₪', IMP: '£', IQD: 'ع.د', IRR: '﷼', ISK: 'kr', JEP: '£', JMD: 'J$',
-  JOD: 'د.ا', KES: 'KSh', KGS: 'сом', KHR: '៛', KMF: 'CF', KPW: '₩', KRW: '₩', KWD: 'د.ك', KYD: '$', KZT: '₸',
-  LAK: '₭', LBP: 'ل.ل', LKR: '₨', LRD: '$', LSL: 'M', LYD: 'ل.د', MAD: 'د.م.', MDL: 'L', MGA: 'Ar', MKD: 'ден',
-  MMK: 'K', MNT: '₮', MOP: 'MOP$', MRU: 'UM', MUR: '₨', MVR: '.ރ', MWK: 'MK', MXN: '$', MYR: 'RM', MZN: 'MT',
-  NAD: '$', NGN: '₦', NIO: 'C$', NOK: 'kr', NPR: '₨', NZD: '$', OMR: 'ر.ع.', PAB: 'B/.', PEN: 'S/.', PGK: 'K',
-  PHP: '₱', PKR: '₨', PLN: 'zł', PYG: '₲', QAR: 'ر.ق', RON: 'lei', RSD: 'دين.', RUB: '₽', RWF: 'FRw', SAR: 'ر.س',
-  SBD: '$', SCR: '₨', SDG: 'ج.س.', SEK: 'kr', SGD: 'S$', SHP: '£', SLL: 'Le', SOS: 'S', SRD: '$', SSP: '£',
-  STN: 'Db', SYP: '£', SZL: 'L', THB: '฿', TJS: 'ЅМ', TMT: 'T', TND: 'د.ت', TOP: 'T$', TRY: '₺', TTD: 'TT$',
-  TWD: 'NT$', TZS: 'TSh', UAH: '₴', UGX: 'USh', UYU: '$U', UZS: 'лв', VES: 'Bs.S', VND: '₫', VUV: 'VT', WST: 'WS$',
-  XAF: 'FCFA', XCD: '$', XOF: 'CFA', XPF: '₣', YER: '﷼', ZAR: 'R', ZMW: 'ZK', ZWL: 'Z$'
+  USD: '$', EUR: 'â‚¬', GBP: 'Â£', JPY: 'Â¥', INR: 'â‚¹', AUD: 'A$', CAD: 'C$', CHF: 'Fr', CNY: 'Â¥', BTC: 'â‚¿', ETH: 'Îž', USDT: '$',
+  AED: 'Ø¯.Ø¥', AFN: 'Ø‹', ALL: 'L', AMD: 'Ö', ANG: 'Æ’', AOA: 'Kz', ARS: '$', AWG: 'Æ’', AZN: 'â‚¼', BAM: 'KM', BBD: '$',
+  BDT: 'à§³', BGN: 'Ð»Ð²', BHD: '.Ø¯.Ø¨', BIF: 'FBu', BMD: '$', BND: '$', BOB: '$b', BRL: 'R$', BSD: '$', BTN: 'Nu.',
+  BWP: 'P', BYN: 'Br', BZD: 'BZ$', CDF: 'FC', CLP: '$', COP: '$', CRC: 'â‚¡', CUP: 'â‚±', CVE: '$', CZK: 'KÄ',
+  DJF: 'Fdj', DKK: 'kr', DOP: 'RD$', DZD: 'Ø¯Ø¬', EGP: 'Â£', ERN: 'Nfk', ETB: 'Br', FJD: '$', FKP: 'Â£', GEL: 'â‚¾',
+  GGP: 'Â£', GHS: 'GHâ‚µ', GIP: 'Â£', GMD: 'D', GNF: 'FG', GTQ: 'Q', GYD: '$', HKD: 'HK$', HNL: 'L', HRK: 'kn',
+  HTG: 'G', HUF: 'Ft', IDR: 'Rp', ILS: 'â‚ª', IMP: 'Â£', IQD: 'Ø¹.Ø¯', IRR: 'ï·¼', ISK: 'kr', JEP: 'Â£', JMD: 'J$',
+  JOD: 'Ø¯.Ø§', KES: 'KSh', KGS: 'ÑÐ¾Ð¼', KHR: 'áŸ›', KMF: 'CF', KPW: 'â‚©', KRW: 'â‚©', KWD: 'Ø¯.Ùƒ', KYD: '$', KZT: 'â‚¸',
+  LAK: 'â‚­', LBP: 'Ù„.Ù„', LKR: 'â‚¨', LRD: '$', LSL: 'M', LYD: 'Ù„.Ø¯', MAD: 'Ø¯.Ù….', MDL: 'L', MGA: 'Ar', MKD: 'Ð´ÐµÐ½',
+  MMK: 'K', MNT: 'â‚®', MOP: 'MOP$', MRU: 'UM', MUR: 'â‚¨', MVR: '.Þƒ', MWK: 'MK', MXN: '$', MYR: 'RM', MZN: 'MT',
+  NAD: '$', NGN: 'â‚¦', NIO: 'C$', NOK: 'kr', NPR: 'â‚¨', NZD: '$', OMR: 'Ø±.Ø¹.', PAB: 'B/.', PEN: 'S/.', PGK: 'K',
+  PHP: 'â‚±', PKR: 'â‚¨', PLN: 'zÅ‚', PYG: 'â‚²', QAR: 'Ø±.Ù‚', RON: 'lei', RSD: 'Ø¯ÙŠÙ†.', RUB: 'â‚½', RWF: 'FRw', SAR: 'Ø±.Ø³',
+  SBD: '$', SCR: 'â‚¨', SDG: 'Ø¬.Ø³.', SEK: 'kr', SGD: 'S$', SHP: 'Â£', SLL: 'Le', SOS: 'S', SRD: '$', SSP: 'Â£',
+  STN: 'Db', SYP: 'Â£', SZL: 'L', THB: 'à¸¿', TJS: 'Ð…Ðœ', TMT: 'T', TND: 'Ø¯.Øª', TOP: 'T$', TRY: 'â‚º', TTD: 'TT$',
+  TWD: 'NT$', TZS: 'TSh', UAH: 'â‚´', UGX: 'USh', UYU: '$U', UZS: 'Ð»Ð²', VES: 'Bs.S', VND: 'â‚«', VUV: 'VT', WST: 'WS$',
+  XAF: 'FCFA', XCD: '$', XOF: 'CFA', XPF: 'â‚£', YER: 'ï·¼', ZAR: 'R', ZMW: 'ZK', ZWL: 'Z$'
 };
 
 // Supported display currencies with their symbols
 const CURRENCY_OPTIONS: { code: string; symbol: string; label: string }[] = [
   { code: 'NATIVE', symbol: '', label: 'Native' },
   { code: 'USD', symbol: '$', label: 'US Dollar' },
-  { code: 'EUR', symbol: '€', label: 'Euro' },
-  { code: 'GBP', symbol: '£', label: 'British Pound' },
-  { code: 'JPY', symbol: '¥', label: 'Japanese Yen' },
-  { code: 'INR', symbol: '₹', label: 'Indian Rupee' },
+  { code: 'EUR', symbol: 'â‚¬', label: 'Euro' },
+  { code: 'GBP', symbol: 'Â£', label: 'British Pound' },
+  { code: 'JPY', symbol: 'Â¥', label: 'Japanese Yen' },
+  { code: 'INR', symbol: 'â‚¹', label: 'Indian Rupee' },
   { code: 'AUD', symbol: 'A$', label: 'Australian Dollar' },
   { code: 'CAD', symbol: 'C$', label: 'Canadian Dollar' },
   { code: 'CHF', symbol: 'Fr', label: 'Swiss Franc' },
-  { code: 'CNY', symbol: '¥', label: 'Chinese Yuan' },
-  { code: 'BTC', symbol: '₿', label: 'Bitcoin' },
-  { code: 'ETH', symbol: 'Ξ', label: 'Ethereum' },
+  { code: 'CNY', symbol: 'Â¥', label: 'Chinese Yuan' },
+  { code: 'BTC', symbol: 'â‚¿', label: 'Bitcoin' },
+  { code: 'ETH', symbol: 'Îž', label: 'Ethereum' },
 ];
 
 // Cached conversion rates relative to USD (USD = 1.0)
@@ -318,7 +420,7 @@ if (typeof window !== 'undefined') {
 }
 
 // Helper to format custom Y-axis tick labels to match the chart style
-// Handles the full spectrum: tiny crypto (0.0{6}847) → normal prices (96,541.01) → market cap (1.80T)
+// Handles the full spectrum: tiny crypto (0.0{6}847) â†’ normal prices (96,541.01) â†’ market cap (1.80T)
 const formatAxisTickText = (val: number, precision: number): string => {
   // Apply currency conversion if active
   const convRate = (typeof window !== 'undefined' && (window as any).__currency_conversion_rate__) || 1;
@@ -334,8 +436,8 @@ const formatAxisTickText = (val: number, precision: number): string => {
 
   const absVal = Math.abs(val);
 
-  // ─── Large value abbreviation (market cap, volume, etc.) ───
-  // For values ≥ 1 million, use compact notation: M, B, T
+  // â”€â”€â”€ Large value abbreviation (market cap, volume, etc.) â”€â”€â”€
+  // For values â‰¥ 1 million, use compact notation: M, B, T
   if (absVal >= 1_000_000_000_000) {
     // Trillions
     const v = val / 1_000_000_000_000;
@@ -352,7 +454,7 @@ const formatAxisTickText = (val: number, precision: number): string => {
     return v.toFixed(2) + 'M';
   }
 
-  // ─── Normal price formatting ───
+  // â”€â”€â”€ Normal price formatting â”€â”€â”€
   let str = val.toFixed(precision);
 
   // 1. Thousands Separator (apply comma grouping to integer part)
@@ -361,7 +463,7 @@ const formatAxisTickText = (val: number, precision: number): string => {
   str = parts.join('.');
 
   // 2. Decimal Folding (apply if there are >= 4 consecutive zeros after decimal point)
-  // e.g., 0.00000847 → 0.0{5}847
+  // e.g., 0.00000847 â†’ 0.0{5}847
   const dotIdx = str.indexOf('.');
   if (dotIdx !== -1) {
     const decimals = str.substring(dotIdx + 1);
@@ -424,7 +526,7 @@ const createLinearYAxisTicks = (params: any) => {
       });
     }
   }
-  // Never return empty — fall back to library defaults to prevent Y-axis collapse
+  // Never return empty â€” fall back to library defaults to prevent Y-axis collapse
   return newTicks.length > 0 ? newTicks : defaultTicks;
 };
 
@@ -486,7 +588,7 @@ const createLogarithmicYAxisTicks = (params: any) => {
       });
     }
   }
-  // Never return empty — fall back to library defaults to prevent Y-axis collapse
+  // Never return empty â€” fall back to library defaults to prevent Y-axis collapse
   return newTicks.length > 0 ? newTicks : defaultTicks;
 };
 
@@ -518,14 +620,14 @@ registerYAxis({
 });
 
 
-// ═══════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 // TradingView-style X-axis: calendar-aligned "nice" ticks with smooth
 // zoom transitions and hierarchical boundary labels.
-// ═══════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 
 
-// ── Nice interval table ──
+// â”€â”€ Nice interval table â”€â”€
 // Clean divisor-based intervals ensuring completely even grid lines.
 const NICE_INTERVALS: Array<{ ms: number; unit: 'second' | 'minute' | 'hour' | 'day' | 'month' | 'year'; amount: number }> = [
   { ms: 1_000,            unit: 'second', amount: 1 },
@@ -787,9 +889,9 @@ const globalCoreCharts = new Set<any>();
 // One page size for the initial chart load and every historical continuation.
 const HISTORY_PAGE_SIZE = 500;
 
-// ═══════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 // DIAGNOSTIC UTILITIES & SESSION LOGS
-// ═══════════════════════════════════════════════════════════════════════
+// â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 (window as any).__chart_log_buffer__ = [];
 (window as any).__chartDebug__ = false;
 
@@ -854,8 +956,8 @@ const logDiagnostic = (msg: string, ...args: any[]) => {
       logs.push(`  Visible Data List Length: ${visibleDataLen}`);
 
       const problems: string[] = [];
-      if (visibleDataLen === 0) problems.push('_visibleRangeDataList is EMPTY — candles will NOT render');
-      if (visibleRange && visibleRange.realFrom >= visibleRange.realTo) problems.push('realFrom >= realTo — no data in range');
+      if (visibleDataLen === 0) problems.push('_visibleRangeDataList is EMPTY â€” candles will NOT render');
+      if (visibleRange && visibleRange.realFrom >= visibleRange.realTo) problems.push('realFrom >= realTo â€” no data in range');
       if (visibleRange && visibleRange.realTo > dataList.length) problems.push('realTo exceeds data length');
       if (barSpace <= 0) problems.push('barSpace is zero or negative');
       if (container && !isInDOM) problems.push('Chart container is NOT in DOM (stale)');
@@ -917,18 +1019,18 @@ const logDiagnostic = (msg: string, ...args: any[]) => {
 
       // Check for problems
       const problems: string[] = [];
-      if (visibleDataLen === 0) problems.push('⚠️ _visibleRangeDataList is EMPTY — candles will NOT render');
-      if (visibleRange && visibleRange.realFrom >= visibleRange.realTo) problems.push('⚠️ realFrom >= realTo — no data in range');
-      if (visibleRange && visibleRange.realTo > dataList.length) problems.push('⚠️ realTo exceeds data length');
-      if (barSpace <= 0) problems.push('⚠️ barSpace is zero or negative');
-      if (container && !document.body.contains(container)) problems.push('⚠️ Chart container is NOT in DOM (stale)');
-      if (panes.length === 0) problems.push('⚠️ No draw panes');
+      if (visibleDataLen === 0) problems.push('âš ï¸ _visibleRangeDataList is EMPTY â€” candles will NOT render');
+      if (visibleRange && visibleRange.realFrom >= visibleRange.realTo) problems.push('âš ï¸ realFrom >= realTo â€” no data in range');
+      if (visibleRange && visibleRange.realTo > dataList.length) problems.push('âš ï¸ realTo exceeds data length');
+      if (barSpace <= 0) problems.push('âš ï¸ barSpace is zero or negative');
+      if (container && !document.body.contains(container)) problems.push('âš ï¸ Chart container is NOT in DOM (stale)');
+      if (panes.length === 0) problems.push('âš ï¸ No draw panes');
 
       if (problems.length > 0) {
         console.warn(`%cPROBLEMS FOUND:`, 'color: #f44336; font-weight: bold');
         problems.forEach(p => console.warn(`  ${p}`));
       } else {
-        console.log('%c✓ No obvious problems detected', 'color: #4caf50');
+        console.log('%câœ“ No obvious problems detected', 'color: #4caf50');
       }
       console.groupEnd();
     } catch (e) {
@@ -936,6 +1038,32 @@ const logDiagnostic = (msg: string, ...args: any[]) => {
     }
   });
   console.groupEnd();
+};
+
+const isInternalHistoryOverlay = (target: any, chart?: any): boolean => {
+  if (!target) return false;
+  if (Array.isArray(target)) {
+    return target.length > 0 && target.every((item) => isInternalHistoryOverlay(item, chart));
+  }
+  const ovName = typeof target === 'string' ? '' : String(target?.name || '');
+  const ovId = typeof target === 'string' ? target : String(target?.id || '');
+  if (
+    ovName === 'future-time-scale' ||
+    ovName === 'zoomInBox' ||
+    ovName === 'zoom-in-box' ||
+    ovId.startsWith('future-time-scale') ||
+    ovId.startsWith('zoomInBox') ||
+    ovId.startsWith('zoom-in-box')
+  ) {
+    return true;
+  }
+  if (ovId && !ovName && typeof chart?.getOverlays === 'function') {
+    try {
+      const existing = chart.getOverlays()?.find((o: any) => o?.id === ovId);
+      if (existing) return isInternalHistoryOverlay(existing);
+    } catch (e) { }
+  }
+  return false;
 };
 
 const originalMapSet = Map.prototype.set;
@@ -971,7 +1099,9 @@ Map.prototype.set = function (key, value) {
             window.dispatchEvent(new CustomEvent('close-table-toolbar', { detail: {} }));
           }
           const res = origRemoveOverlay.apply(this, arguments as any);
-          setTimeout(() => window.dispatchEvent(new CustomEvent('save-history-state')), 50);
+          if (!(this as any).__is_restoring_history__ && !isInternalHistoryOverlay(options, this)) {
+            window.dispatchEvent(new CustomEvent('save-history-state'));
+          }
           return res;
         };
       }
@@ -1000,7 +1130,9 @@ Map.prototype.set = function (key, value) {
           const timeScaleStore = typeof chartStore.getTimeScaleStore === 'function' ? chartStore.getTimeScaleStore() : chartStore._timeScaleStore;
           if (timeScaleStore && typeof timeScaleStore.setLastBarRightSideDiffBarCount === 'function') {
             const globalStyles = (typeof window !== 'undefined' ? (window as any).__chart_styles__ : null) || {};
-            const targetBarCount = cachedBarCount !== undefined ? cachedBarCount : (globalStyles.marginRight !== undefined ? globalStyles.marginRight : 10);
+            const activeType = chartInstance?.__active_chart_type__ || 'candle_solid';
+            const { rightOffsetBars } = getChartTypeViewportDefaults(activeType, globalStyles.marginRight);
+            const targetBarCount = cachedBarCount !== undefined ? cachedBarCount : rightOffsetBars;
             timeScaleStore.setLastBarRightSideDiffBarCount(targetBarCount);
             if (typeof timeScaleStore._adjustVisibleRange === 'function') {
               timeScaleStore._adjustVisibleRange();
@@ -1018,9 +1150,12 @@ Map.prototype.set = function (key, value) {
         targetObj.__is_update_data_hijacked__ = true;
         const origUpdateData = targetObj.updateData;
         targetObj.updateData = function () {
+          if ((this.__replay_mode__ || this.__replay_selecting__) && !this.__replay_internal_update__) {
+            return;
+          }
           // TickerPen natively handles offset stability during updateData
           // (it adjusts _lastBarRightSideDiffBarCount when new candles are added).
-          // No restore needed here — restoring was CAUSING the snap-back.
+          // No restore needed here â€” restoring was CAUSING the snap-back.
           const chartStore = typeof this.getChartStore === 'function' ? this.getChartStore() : this._chartStore;
           const timeScaleStore = typeof chartStore?.getTimeScaleStore === 'function' ? chartStore.getTimeScaleStore() : chartStore?._timeScaleStore;
           const dataCount = typeof this.getDataList === 'function' ? this.getDataList().length : 0;
@@ -1048,8 +1183,18 @@ Map.prototype.set = function (key, value) {
         targetObj.__is_apply_new_data_hijacked__ = true;
         const origApplyNewData = targetObj.applyNewData;
         targetObj.applyNewData = function () {
+          const callArgs = Array.from(arguments);
+          if (
+            this.__replay_mode__ &&
+            !this.__replay_internal_update__ &&
+            Array.isArray(callArgs[0]) &&
+            callArgs[0].length > 0 &&
+            typeof this.__replay_filter_apply_new_data__ === 'function'
+          ) {
+            callArgs[0] = this.__replay_filter_apply_new_data__(callArgs[0]);
+          }
           const targetTimestamp = this.__target_historical_timestamp__;
-          const res = origApplyNewData.apply(this, arguments as any);
+          const res = origApplyNewData.apply(this, callArgs as any);
           // applyNewData resets the library's page flags. A timeframe switch
           // may intentionally load a historical window, so retain both edges
           // as pageable until each endpoint is actually exhausted.
@@ -1057,7 +1202,7 @@ Map.prototype.set = function (key, value) {
             const freshStore = typeof this.getChartStore === 'function' ? this.getChartStore() : this._chartStore;
             if (freshStore?._dataLoadMore) {
               freshStore._dataLoadMore.forward = true;
-              freshStore._dataLoadMore.backward = true;
+              freshStore._dataLoadMore.backward = !this.__replay_mode__;
             }
             const freshTimeScale = typeof freshStore?.getTimeScaleStore === 'function'
               ? freshStore.getTimeScaleStore()
@@ -1197,7 +1342,7 @@ Map.prototype.set = function (key, value) {
           }
 
           // Hijack _adjustVisibleRange (the INTERNAL method TickerPen calls during scroll/zoom/data updates)
-          // to enforce max offsets and left-margin clamping. No offset restoration — TickerPen handles it natively.
+          // to enforce max offsets and left-margin clamping. No offset restoration â€” TickerPen handles it natively.
           if (TimeScaleStoreProto && !TimeScaleStoreProto.__is_adjust_range_hijacked__) {
             TimeScaleStoreProto.__is_adjust_range_hijacked__ = true;
             const origInternalAdjust = TimeScaleStoreProto._adjustVisibleRange;
@@ -1446,7 +1591,7 @@ function formatTimestamp(timestamp: number, pattern: string, showDayOfWeek: bool
     .trim();
 }
 
-export function formatCustomDateStamp(timestamp: number): string {
+function formatCustomDateStamp(timestamp: number): string {
   if (typeof timestamp !== 'number' || !Number.isFinite(timestamp)) return '';
   const showWeekday = (typeof window !== 'undefined' ? (window as any).__custom_date_show_weekday__ : true) ?? true;
   const datePattern = (typeof window !== 'undefined' ? (window as any).__custom_date_format__ : null) || "Mon 29 Sep '97";
@@ -1567,21 +1712,21 @@ if (utils && typeof utils.formatDate === 'function') {
       let template = format;
       let type = arguments[3];
 
-      // Handle (dtFormat, timestamp, template, type) — traditional 4-arg signature
+      // Handle (dtFormat, timestamp, template, type) â€” traditional 4-arg signature
       if (typeof timestamp === 'number') {
         dtFormat = dateTimeFormat;
         ts = timestamp;
         template = format;
         type = arguments[3];
       }
-      // Handle (timestamp, template, type) signature — first arg is number
+      // Handle (timestamp, template, type) signature â€” first arg is number
       else if (typeof dateTimeFormat === 'number') {
         ts = dateTimeFormat;
         template = timestamp;
         type = format;
         dtFormat = null;
       }
-      // Detect v10 object signature — must actually have a timestamp property
+      // Detect v10 object signature â€” must actually have a timestamp property
       else if (dateTimeFormat && typeof dateTimeFormat === 'object' && 'timestamp' in dateTimeFormat) {
         const params = dateTimeFormat;
         dtFormat = params.dateTimeFormat;
@@ -1621,7 +1766,7 @@ if (utils && typeof utils.formatDate === 'function') {
         }
       }
 
-      // Fallback – guard against invalid timestamps that would throw in DateTimeFormat
+      // Fallback â€“ guard against invalid timestamps that would throw in DateTimeFormat
       try {
         if (dateTimeFormat && typeof dateTimeFormat === 'object' && 'timestamp' in dateTimeFormat) {
           const params = dateTimeFormat;
@@ -1645,19 +1790,18 @@ registerIndicator({
   shortName: 'VOL',
   precision: 0,
   zLevel: -1,
-  calcParams: [0.24],
-  figures: [
-    { key: 'up', title: 'Up Volume: ', type: 'bar' },
-    { key: 'down', title: 'Down Volume: ', type: 'bar' }
-  ],
-  styles: {
-    bars: [
-      { color: 'rgba(38, 166, 154, 1)' },
-      { color: 'rgba(239, 83, 80, 1)' }
-    ]
-  },
+  calcParams: [0.6],
+  // The custom draw callback paints these bars inside the candle pane. Do not
+  // expose volume as native bar figures here: TickerPen includes figure values
+  // in the main price-axis range, which compresses the candles around zero.
+  figures: [],
   calc: (tickerPenDataList: any[]) => {
-    return tickerPenDataList.map(k => ({ volume: k.volume }));
+    return tickerPenDataList.map(k => {
+      const volume = Number(k?.volume ?? k?.vol ?? 0);
+      const up = Number.isFinite(volume) && volume > 0 && Number(k?.close) >= Number(k?.open) ? volume : 0;
+      const down = Number.isFinite(volume) && volume > 0 && Number(k?.close) < Number(k?.open) ? volume : 0;
+      return { volume: Number.isFinite(volume) && volume > 0 ? volume : 0, up, down };
+    });
   },
   createTooltipDataSource: (params: any) => {
     const { chart, crosshair, defaultStyles } = params;
@@ -1685,23 +1829,28 @@ registerIndicator({
       }
     }
 
-    // Use the independent up/down colors for tooltip too!
-    const upColor = 'rgba(38, 166, 154, 1)';
-    const downColor = 'rgba(239, 83, 80, 1)';
+    // Respect status line values toggle and use the configured up/down bar colors for tooltip
+    const barsStyles = params?.indicator?.styles?.bars;
+    const upColor = barsStyles?.[0]?.color || 'rgba(38, 166, 154, 1)';
+    const downColor = barsStyles?.[1]?.color || 'rgba(239, 83, 80, 1)';
     const color = k ? ((k.close ?? 0) >= (k.open ?? 0) ? upColor : downColor) : (defaultStyles?.tooltip?.text?.color || '#d1d4dc');
+    const showValues = typeof window === 'undefined' || (window as any).__status_indicator_values__ !== false;
 
     return {
       name: 'VOL',
       calcParamsText: '',
-      values: [
-        {
-          title: 'Volume: ',
-          value: {
-            text: formattedVolume,
-            color: color
+      features: [],
+      legends: showValues
+        ? [
+          {
+            title: { text: 'Volume: ', color: defaultStyles?.tooltip?.text?.color || '#868993' },
+            value: {
+              text: formattedVolume,
+              color: color
+            }
           }
-        }
-      ]
+        ]
+        : []
     };
   },
   draw: (params: any) => {
@@ -1729,16 +1878,18 @@ registerIndicator({
       ? chart.getBarSpace()
       : (params.barSpace || { bar: 6, halfBar: 3 });
 
-    const from = Math.max(0, visibleRange.from ?? 0);
-    const to = Math.min(tickerPenDataList.length, visibleRange.to ?? tickerPenDataList.length);
-    const { height } = bounding;
+    const from = Math.max(0, Math.floor(Number(visibleRange.from ?? 0)));
+    const to = Math.min(tickerPenDataList.length, Math.ceil(Number(visibleRange.to ?? tickerPenDataList.length)));
+    const width = Number(bounding.width) || 0;
+    const height = Number(bounding.height) || 0;
+    if (width <= 0 || height <= 0 || to <= from) return false;
 
     // 1. Find the maximum volume in the visible range to scale the bars
     let maxVolume = 0;
     for (let i = from; i < to; i++) {
       const k = tickerPenDataList[i];
       const vol = Number(k?.volume ?? k?.vol ?? 0);
-      if (vol > maxVolume) {
+      if (Number.isFinite(vol) && vol > maxVolume) {
         maxVolume = vol;
       }
     }
@@ -1746,9 +1897,11 @@ registerIndicator({
     if (maxVolume === 0) return false;
 
     // 2. Draw the volume bars at the bottom 20% of the viewport height (similar to TradingView / Lightweight Charts)
-    const maxBarHeight = height * 0.20;
-    const barW = barSpace?.bar ?? 6;
-    const halfBarWidth = Math.max(1, (barW * 0.8) / 2);
+    const maxBarHeight = height * 0.24;
+    const barW = Number(barSpace?.bar) || 6;
+    // Volume columns in TradingView nearly fill each bar interval, leaving
+    // only a narrow separation between adjacent columns.
+    const halfBarWidth = Math.max(0.5, (barW * 0.9) / 2);
 
     // Default independent colors (defaults to standard #26a69a and #ef5350)
     let upColor = 'rgba(38, 166, 154, 1)';
@@ -1764,10 +1917,9 @@ registerIndicator({
       }
     }
 
-    // Access opacity from calcParams (default is 0.24)
-    const opacity = (indicator && indicator.calcParams && typeof indicator.calcParams[0] === 'number')
-      ? indicator.calcParams[0]
-      : 0.24;
+    // Keep the default close to the standard volume overlay's visible strength.
+    const opacityValue = Number(indicator?.calcParams?.[0]);
+    const opacity = Number.isFinite(opacityValue) ? Math.min(1, Math.max(0, opacityValue)) : 0.6;
 
     ctx.save();
     ctx.globalAlpha = opacity; // Translucent overlay with configurable opacity
@@ -1777,9 +1929,12 @@ registerIndicator({
       if (!k) continue;
 
       const vol = Number(k.volume ?? k.vol ?? 0);
-      const x = typeof xAxis.convertToPixel === 'function' ? xAxis.convertToPixel(i) : 0;
+      if (!Number.isFinite(vol) || vol <= 0) continue;
+      const x = typeof xAxis.convertToPixel === 'function' ? xAxis.convertToPixel(i) : NaN;
+      if (!Number.isFinite(x) || x < -halfBarWidth || x > width + halfBarWidth) continue;
       const barHeight = (vol / maxVolume) * maxBarHeight;
-      const y = height - barHeight;
+      if (!Number.isFinite(barHeight) || barHeight <= 0) continue;
+      const y = Math.max(0, height - barHeight);
 
       // Color coding (green/red matching the price action)
       ctx.fillStyle = (k.close ?? 0) >= (k.open ?? 0) ? upColor : downColor;
@@ -1866,6 +2021,25 @@ const englishTranslations = {
   adosc: 'Chaikin Osc',
   natr: 'NATR',
   stddev: 'StdDev',
+  hma: 'HMA',
+  vwma: 'VWMA',
+  supertrend: 'Supertrend',
+  ichimoku: 'Ichimoku',
+  donchian: 'Donchian Channels',
+  keltner: 'Keltner Channels',
+  anchored_vwap: 'Anchored VWAP',
+  zigzag: 'Zig Zag',
+  volume_profile: 'Volume Profile (VPVR)',
+  fvg_smc: 'Fair Value Gaps & BOS',
+  cvd: 'Cumulative Volume Delta',
+  cmf: 'Chaikin Money Flow',
+  sqzmom: 'Squeeze Momentum',
+  chop: 'Choppiness Index',
+  tsi: 'True Strength Index',
+  uo: 'Ultimate Oscillator',
+  bbw: 'Bollinger Bandwidth',
+  bbp: 'Bollinger %B',
+  vol_delta_overlay: 'Volume + Delta Overlay',
 
   // Settings Panel Keys
   candle_type: 'Candle Type',
@@ -1931,10 +2105,13 @@ loadLocales('en-US', englishTranslations);
 interface TickerPenProWidgetProps {
   idx?: number;
   symbol: string;
+  chartType?: string;
   onSymbolChange?: (symbol: string) => void;
   layout?: string;
   onLayoutChange?: (layout: string) => void;
   drawingBarVisible?: boolean;
+  /** Replaces the chart library's toolbar with the app's custom bars. */
+  customBarsEnabled?: boolean;
   headerVisible?: boolean;
   isActive?: boolean;
   positions?: ChartPosition[];
@@ -2105,7 +2282,12 @@ function getAssetName(ticker: string): string {
 
 // Helper to resolve symbol logo URL
 function getSymbolLogoUrl(ticker: string): string {
-  const base = ticker.toUpperCase().replace('USDT', '').replace('-', '').replace('/', '');
+  const normalized = ticker.toUpperCase().trim().replace(/[-_/]/g, '');
+  // Binance pairs often have quote assets other than USDT (BTC, FDUSD, USDC,
+  // etc.). CoinCap serves token icons by base asset symbol, not by pair.
+  const quoteAssets = ['USDT', 'USDC', 'BUSD', 'FDUSD', 'TUSD', 'BTC', 'ETH', 'BNB', 'USD'];
+  const quote = quoteAssets.find(asset => normalized.endsWith(asset) && normalized.length > asset.length);
+  const base = quote ? normalized.slice(0, -quote.length) : normalized;
   return `https://assets.coincap.io/assets/icons/${base.toLowerCase()}@2x.png`;
 }
 
@@ -2158,7 +2340,7 @@ function applyColorOpacity(color: string, opacity: number): string {
 
 /**
  * Auto-detect price precision from raw Binance tickerpen API response strings.
- * Binance returns prices as strings like "96541.01000000" — the tickSize
+ * Binance returns prices as strings like "96541.01000000" â€” the tickSize
  * determines which trailing zeros are padding vs. significant.
  * This function finds the maximum meaningful decimal places across a sample
  * of OHLC price strings by stripping trailing zeros.
@@ -2201,16 +2383,16 @@ function mapSymbolInfo(symbol: string): SymbolInfo {
 
   let info: SymbolInfo;
 
-  // ─── Priority 1: Check Binance exchangeInfo API cache for exact precision ───
+  // â”€â”€â”€ Priority 1: Check Binance exchangeInfo API cache for exact precision â”€â”€â”€
   // The Binance API's PRICE_FILTER.tickSize gives the exact tick increment
-  // (e.g., "0.01000000" → 2 decimals, "0.00000001" → 8 decimals).
+  // (e.g., "0.01000000" â†’ 2 decimals, "0.00000001" â†’ 8 decimals).
   // This is the most accurate source for any Binance-listed symbol.
   if (cachedBinanceSymbols && cachedBinanceSymbols.length > 0) {
     const apiMatch = cachedBinanceSymbols.find(
       (sym: SymbolInfo) => sym.ticker.toUpperCase() === clean
     );
     if (apiMatch) {
-      // Use exact API-derived precision — override everything
+      // Use exact API-derived precision â€” override everything
       const result: SymbolInfo = {
         ...apiMatch,
         logo: getSymbolLogoUrl(clean),
@@ -2220,7 +2402,7 @@ function mapSymbolInfo(symbol: string): SymbolInfo {
     }
   }
 
-  // ─── Priority 2: Market-specific heuristic detection ───
+  // â”€â”€â”€ Priority 2: Market-specific heuristic detection â”€â”€â”€
   // 1. Forex Identification
   const majorCurrencies = ['EUR', 'GBP', 'USD', 'JPY', 'AUD', 'CAD', 'CHF', 'NZD', 'SGD', 'HKD', 'TRY', 'MXN', 'SEK', 'NOK', 'ZAR'];
   const isForexPair = clean.length === 6 && majorCurrencies.includes(clean.substring(0, 3)) && majorCurrencies.includes(clean.substring(3, 6));
@@ -2427,6 +2609,8 @@ function aggregateBars(bars: TickerPenData[], targetPeriodMs: number): TickerPen
         low: bar.low,
         close: bar.close,
         volume: Number(bar.volume || 0),
+        buyVolume: Number(bar.buyVolume || 0),
+        sellVolume: Number(bar.sellVolume || 0),
         turnover: Number(bar.turnover || 0),
       });
     } else {
@@ -2434,6 +2618,8 @@ function aggregateBars(bars: TickerPenData[], targetPeriodMs: number): TickerPen
       existing.low = Math.min(existing.low, bar.low);
       existing.close = bar.close;
       existing.volume = (existing.volume || 0) + Number(bar.volume || 0);
+      existing.buyVolume = (existing.buyVolume || 0) + Number(bar.buyVolume || 0);
+      existing.sellVolume = (existing.sellVolume || 0) + Number(bar.sellVolume || 0);
       if (bar.turnover) existing.turnover = (existing.turnover || 0) + Number(bar.turnover || 0);
     }
   }
@@ -2441,28 +2627,130 @@ function aggregateBars(bars: TickerPenData[], targetPeriodMs: number): TickerPen
   return [...map.values()].sort((a, b) => a.timestamp - b.timestamp);
 }
 
-const getLayoutIcon = (lay: string) => {
-  const prefix = `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none;">`;
-  const suffix = `</svg>`;
+const isLadderChartType = (cType?: string | null): boolean => cType === 'footprint' || cType === 'orderflow';
 
-  if (lay === '2v') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M12 3v18"></path>${suffix}`;
-  if (lay === '2h') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M3 12h18"></path>${suffix}`;
-  if (lay === '3v') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M9 3v18M15 3v18"></path>${suffix}`;
-  if (lay === '3h') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M3 9h18M3 15h18"></path>${suffix}`;
-  if (lay === '3g') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M12 3v18M12 12h9"></path>${suffix}`;
-  if (lay === '3g2') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M3 12h18M12 12v9"></path>${suffix}`;
-  if (lay === '3g3') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M3 12h18M12 3v9"></path>${suffix}`;
-  if (lay === '3g4') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M12 3v18M3 12h9"></path>${suffix}`;
-  if (lay === '4') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M12 3v18M3 12h18"></path>${suffix}`;
-  if (lay === '5') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M3 12h18M12 3v9M9 12v9M15 12v9"></path>${suffix}`;
-  if (lay === '6') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M8 3v18M16 3v18M3 12h18"></path>${suffix}`;
-  if (lay === '7') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M3 12h18M9 3v9M15 3v9M7.5 12v9M12 12v9M16.5 12v9"></path>${suffix}`;
-  if (lay === '8') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M7 3v18M12 3v18M17 3v18M3 12h18"></path>${suffix}`;
-  if (lay === '9') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M9 3v18M15 3v18M3 9h18M3 15h18"></path>${suffix}`;
-  if (lay === '10') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M6.6 3v18M10.2 3v18M13.8 3v18M17.4 3v18M3 12h18"></path>${suffix}`;
-  if (lay === '12') return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><path d="M7.5 3v18M12 3v18M16.5 3v18M3 9h18M3 15h18"></path>${suffix}`;
-  return `${prefix}<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>${suffix}`;
-};
+const NON_SYNCED_INDICATOR_NAMES = new Set([
+  'FOOTPRINT_OVERLAY',
+  'ORDERFLOW_OVERLAY',
+  'VOL OVERLAY',
+  'VOL_DELTA_OVERLAY',
+  'KAGI_OVERLAY',
+  'POINT_FIGURE_OVERLAY',
+  'BASELINE_OVERLAY',
+  'VOLUME_PROFILE_OVERLAY',
+  'MARKET_PROFILE_OVERLAY',
+]);
+
+function readViewportTimestampBounds(
+  coreChart: any,
+  period: Period,
+): { leftTs: number; rightEdgeTs: number; spanMs: number } | null {
+  try {
+    const chartStore = coreChart?._chartStore || coreChart?.chartStore;
+    const timeScaleStore = typeof chartStore?.getTimeScaleStore === 'function'
+      ? chartStore.getTimeScaleStore()
+      : chartStore?._timeScaleStore;
+    const dataList = (typeof coreChart?.getDataList === 'function' ? coreChart.getDataList() : chartStore?._dataList) || [];
+    if (!timeScaleStore || !Array.isArray(dataList) || dataList.length === 0) return null;
+
+    const barSpace = (typeof timeScaleStore.getBarSpace === 'function'
+      ? timeScaleStore.getBarSpace().bar
+      : timeScaleStore._barSpace) || 6;
+    const totalBarSpace = timeScaleStore._totalBarSpace || 800;
+    const lastBarDiff = typeof timeScaleStore.getLastBarRightSideDiffBarCount === 'function'
+      ? timeScaleStore.getLastBarRightSideDiffBarCount()
+      : (timeScaleStore._lastBarRightSideDiffBarCount || 0);
+    const periodMs = Math.max(60_000, getPeriodDurationMs(period));
+
+    const tsAtFloatIdx = (floatIdx: number): number => {
+      const lastIdx = dataList.length - 1;
+      if (floatIdx >= lastIdx) {
+        return Number(dataList[lastIdx].timestamp) + (floatIdx - lastIdx) * periodMs;
+      }
+      if (floatIdx <= 0) {
+        return Number(dataList[0].timestamp) + floatIdx * periodMs;
+      }
+      const floorIdx = Math.floor(floatIdx);
+      const frac = floatIdx - floorIdx;
+      const t0 = Number(dataList[floorIdx].timestamp);
+      const t1 = Number(dataList[Math.min(lastIdx, floorIdx + 1)].timestamp);
+      return t0 + frac * (t1 - t0 || periodMs);
+    };
+
+    const rightFloatIdx = (dataList.length - 1) + lastBarDiff;
+    const visibleBars = Math.max(1, totalBarSpace / Math.max(0.5, barSpace));
+    const leftFloatIdx = rightFloatIdx - visibleBars;
+    const rightEdgeTs = tsAtFloatIdx(rightFloatIdx);
+    const leftTs = tsAtFloatIdx(leftFloatIdx);
+    if (!Number.isFinite(rightEdgeTs) || !Number.isFinite(leftTs) || rightEdgeTs <= leftTs) return null;
+    return { leftTs, rightEdgeTs, spanMs: rightEdgeTs - leftTs };
+  } catch {
+    return null;
+  }
+}
+
+function applyViewportTimestampBounds(
+  coreChart: any,
+  period: Period,
+  detail: LayoutSyncViewportDetail,
+  syncDateRange: boolean,
+): void {
+  try {
+    const chartStore = coreChart?._chartStore || coreChart?.chartStore;
+    const timeScaleStore = typeof chartStore?.getTimeScaleStore === 'function'
+      ? chartStore.getTimeScaleStore()
+      : chartStore?._timeScaleStore;
+    const dataList = (typeof coreChart?.getDataList === 'function' ? coreChart.getDataList() : chartStore?._dataList) || [];
+    if (!timeScaleStore || !Array.isArray(dataList) || dataList.length === 0) return;
+
+    const periodMs = Math.max(60_000, getPeriodDurationMs(period));
+    const totalBarSpace = timeScaleStore._totalBarSpace || 800;
+
+    if (syncDateRange && detail.spanMs > 0) {
+      const desiredBars = Math.max(2, detail.spanMs / periodMs);
+      const nextBarSpace = Math.max(0.6, Math.min(300, totalBarSpace / desiredBars));
+      if (typeof timeScaleStore.setBarSpace === 'function') {
+        timeScaleStore.setBarSpace(nextBarSpace);
+      } else if (typeof coreChart.setBarSpace === 'function') {
+        coreChart.setBarSpace(nextBarSpace);
+      }
+    }
+
+    const barSpace = (typeof timeScaleStore.getBarSpace === 'function'
+      ? timeScaleStore.getBarSpace().bar
+      : timeScaleStore._barSpace) || 6;
+
+    const lastIdx = dataList.length - 1;
+    const firstTs = Number(dataList[0].timestamp);
+    const lastTs = Number(dataList[lastIdx].timestamp);
+    let targetRightFloatIdx = lastIdx;
+    if (detail.rightEdgeTs >= lastTs) {
+      targetRightFloatIdx = lastIdx + (detail.rightEdgeTs - lastTs) / periodMs;
+    } else if (detail.rightEdgeTs <= firstTs) {
+      targetRightFloatIdx = (detail.rightEdgeTs - firstTs) / periodMs;
+    } else {
+      const nearestIdx = findBarIndexAtOrBeforeTimestamp(dataList, detail.rightEdgeTs);
+      const nextIdx = Math.min(lastIdx, nearestIdx + 1);
+      const t0 = Number(dataList[nearestIdx].timestamp);
+      const t1 = Number(dataList[nextIdx].timestamp);
+      const frac = t1 > t0 ? (detail.rightEdgeTs - t0) / (t1 - t0) : 0;
+      targetRightFloatIdx = nearestIdx + frac;
+    }
+
+    const nextLastBarDiff = targetRightFloatIdx - lastIdx;
+    const nextOffsetDistance = nextLastBarDiff * barSpace;
+    if (typeof timeScaleStore.setOffsetRightDistance === 'function') {
+      timeScaleStore.setOffsetRightDistance(nextOffsetDistance, true);
+    } else if (typeof coreChart.setOffsetRightDistance === 'function') {
+      coreChart.setOffsetRightDistance(nextOffsetDistance);
+    }
+    coreChart.__user_panned_bar_count__ = typeof timeScaleStore.getLastBarRightSideDiffBarCount === 'function'
+      ? timeScaleStore.getLastBarRightSideDiffBarCount()
+      : nextLastBarDiff;
+  } catch { }
+}
+
+const getLayoutIcon = (lay: string) => buildLayoutIconSvg(lay, 21, 21, 1.9);
 
 let cachedBinanceSymbols: SymbolInfo[] | null = null;
 let isFetchingSymbols = false;
@@ -2563,7 +2851,7 @@ async function binanceFetch(path: string, timeoutMs: number = 2000): Promise<any
     xhr.send();
   });
 
-  // Race all URLs — first success wins
+  // Race all URLs â€” first success wins
   return new Promise<any>((resolve, reject) => {
     let rejectedCount = 0;
     const errors: any[] = [];
@@ -2633,7 +2921,6 @@ fetchCoincapPrices();
 class CustomDatafeed {
   private sockets = new Map<string, WebSocket>();
   private pollingIntervals = new Map<string, ReturnType<typeof setInterval>>();
-  private managerUnsubscribers = new Map<string, () => void>();
   private onSubscribeCallback?: () => void;
   private currentSubscriptionKey?: string;
 
@@ -2694,11 +2981,6 @@ class CustomDatafeed {
   }
 
   private clearLiveUpdates(subKey: string): void {
-    const unsubscribeManager = this.managerUnsubscribers.get(subKey);
-    if (unsubscribeManager) {
-      try { unsubscribeManager(); } catch (e) { }
-      this.managerUnsubscribers.delete(subKey);
-    }
     if (this.sockets.has(subKey)) {
       try { this.sockets.get(subKey)?.close(); } catch (e) { }
       this.sockets.delete(subKey);
@@ -2746,6 +3028,8 @@ class CustomDatafeed {
                 low: Number(item[3]),
                 close: Number(item[4]),
                 volume: Number(item[5]),
+                buyVolume: Number(item[9]) || 0,
+                sellVolume: Math.max(0, Number(item[5]) - (Number(item[9]) || 0)),
               }));
               const rawTickerPenBars = isAggregatedPeriod(period)
                 ? aggregateBars(rawData, getTargetPeriodMs(period))
@@ -2901,6 +3185,8 @@ class CustomDatafeed {
                 low: Number(k.l),
                 close: Number(k.c),
                 volume: Number(k.v),
+                buyVolume: Number(k.V) || 0,
+                sellVolume: Math.max(0, Number(k.v) - (Number(k.V) || 0)),
               };
 
               let tick = rawTick;
@@ -2916,7 +3202,13 @@ class CustomDatafeed {
                     lastCandle.high = Math.max(lastCandle.high, rawTick.high);
                     lastCandle.low = Math.min(lastCandle.low, rawTick.low);
                     lastCandle.close = rawTick.close;
-                    tick = { ...lastCandle, volume: lastCandle.volume ?? 0, symbol: upperTicker };
+                    tick = {
+                      ...lastCandle,
+                      volume: lastCandle.volume ?? 0,
+                      buyVolume: Number(lastCandle.buyVolume ?? rawTick.buyVolume) || 0,
+                      sellVolume: Number(lastCandle.sellVolume ?? rawTick.sellVolume) || 0,
+                      symbol: upperTicker,
+                    };
                   } else if (bucketTs > lastCandle.timestamp) {
                     const newBucket = {
                       symbol: upperTicker,
@@ -2925,7 +3217,9 @@ class CustomDatafeed {
                       high: rawTick.high,
                       low: rawTick.low,
                       close: rawTick.close,
-                      volume: rawTick.volume
+                      volume: rawTick.volume,
+                      buyVolume: rawTick.buyVolume,
+                      sellVolume: rawTick.sellVolume
                     };
                     this.lastRawData.push(newBucket);
                     if (this.lastRawData.length > 5000) this.lastRawData.shift();
@@ -2939,7 +3233,9 @@ class CustomDatafeed {
                     high: rawTick.high,
                     low: rawTick.low,
                     close: rawTick.close,
-                    volume: rawTick.volume
+                    volume: rawTick.volume,
+                    buyVolume: rawTick.buyVolume,
+                    sellVolume: rawTick.sellVolume
                   };
                   this.lastRawData = [tick];
                 }
@@ -2954,6 +3250,8 @@ class CustomDatafeed {
                     lastCandle.low = Math.min(lastCandle.low, tick.low);
                     lastCandle.close = tick.close;
                     lastCandle.volume = tick.volume;
+                    lastCandle.buyVolume = tick.buyVolume;
+                    lastCandle.sellVolume = tick.sellVolume;
                   } else if (tick.timestamp > lastCandle.timestamp) {
                     const timeframeMs = this.activeTimeframeMs || 60000;
                     if (tick.timestamp - lastCandle.timestamp <= Math.max(timeframeMs * 4, 3600000)) {
@@ -3046,6 +3344,8 @@ class CustomDatafeed {
               low: Number(item[3]),
               close: Number(item[4]),
               volume: Number(item[5]),
+              buyVolume: Number(item[9]) || 0,
+              sellVolume: Math.max(0, Number(item[5]) - (Number(item[9]) || 0)),
             };
 
             let tick = rawTick;
@@ -3061,7 +3361,13 @@ class CustomDatafeed {
                   lastCandle.high = Math.max(lastCandle.high, rawTick.high);
                   lastCandle.low = Math.min(lastCandle.low, rawTick.low);
                   lastCandle.close = rawTick.close;
-                  tick = { ...lastCandle, volume: lastCandle.volume ?? 0, symbol: upperTicker };
+                  tick = {
+                    ...lastCandle,
+                    volume: lastCandle.volume ?? 0,
+                    buyVolume: Number(lastCandle.buyVolume ?? rawTick.buyVolume) || 0,
+                    sellVolume: Number(lastCandle.sellVolume ?? rawTick.sellVolume) || 0,
+                    symbol: upperTicker,
+                  };
                 } else if (bucketTs > lastCandle.timestamp) {
                   const newBucket = {
                     symbol: upperTicker,
@@ -3070,7 +3376,9 @@ class CustomDatafeed {
                     high: rawTick.high,
                     low: rawTick.low,
                     close: rawTick.close,
-                    volume: rawTick.volume
+                    volume: rawTick.volume,
+                    buyVolume: rawTick.buyVolume,
+                    sellVolume: rawTick.sellVolume,
                   };
                   this.lastRawData.push(newBucket);
                   if (this.lastRawData.length > 5000) this.lastRawData.shift();
@@ -3084,7 +3392,9 @@ class CustomDatafeed {
                   high: rawTick.high,
                   low: rawTick.low,
                   close: rawTick.close,
-                  volume: rawTick.volume
+                  volume: rawTick.volume,
+                  buyVolume: rawTick.buyVolume,
+                  sellVolume: rawTick.sellVolume,
                 };
                 this.lastRawData = [tick];
               }
@@ -3099,6 +3409,8 @@ class CustomDatafeed {
                   lastCandle.low = Math.min(lastCandle.low, tick.low);
                   lastCandle.close = tick.close;
                   lastCandle.volume = tick.volume;
+                  lastCandle.buyVolume = tick.buyVolume;
+                  lastCandle.sellVolume = tick.sellVolume;
                 } else if (tick.timestamp > lastCandle.timestamp) {
                   const timeframeMs = this.activeTimeframeMs || 60000;
                   if (tick.timestamp - lastCandle.timestamp <= Math.max(timeframeMs * 4, 3600000)) {
@@ -3164,53 +3476,11 @@ class CustomDatafeed {
 
     const SUPPORTED_BINANCE_INTERVALS = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', '1M'];
     const isSupportedInterval = SUPPORTED_BINANCE_INTERVALS.includes(binanceInterval);
-    const settings = marketDatafeedManager.getSettings();
-    const market = ((symbol as any).market || marketDatafeedManager.detectMarket(upperTicker)) as MarketCategory;
-    const marketConfig = settings.separate[market];
-    const isCustomCryptoConnection = market === 'crypto' && settings.mode === 'separate' && Boolean(
-      marketConfig?.customHandler ||
-      (marketConfig?.restUrl && !marketConfig.restUrl.includes('binance.com')) ||
-      (marketConfig?.wsUrl && !marketConfig.wsUrl.includes('stream.binance.com'))
-    );
-    // The manager owns all unified requests, every non-crypto market, and
-    // explicitly configured crypto connections. Native Binance is reserved
-    // for the default separate crypto connection only.
-    const useManagerFeed = settings.mode === 'unified' || market !== 'crypto' || isCustomCryptoConnection;
-    const useRealTimeFeed = !useManagerFeed && isSupportedInterval;
-
-    // Listen to MarketDatafeedManager live updates (webhook or external push)
-    if (useManagerFeed) {
-      try {
-        const unsubscribeManager = marketDatafeedManager.subscribe(symbol, period, (liveCandle) => {
-        if (this.currentSubscriptionKey !== subKey) return;
-        const rawTick = {
-          symbol: upperTicker,
-          timestamp: liveCandle.timestamp,
-          open: liveCandle.open,
-          high: liveCandle.high,
-          low: liveCandle.low,
-          close: liveCandle.close,
-          volume: liveCandle.volume || 0
-        };
-        this.lastLivePrice = rawTick.close;
-        this.lastLiveTick = rawTick;
-        if (typeof window !== 'undefined') {
-          (window as any).__last_live_price__ = rawTick.close;
-          (window as any).__last_live_symbol__ = upperTicker;
-        }
-        const finalTick = this.isHeikinAshi() ? calculateHeikinAshiTick(rawTick, this.lastRawData) : rawTick;
-        callback(finalTick);
-        if (this.onLiveTickCallback) {
-          this.onLiveTickCallback(finalTick);
-        }
-        });
-        this.managerUnsubscribers.set(subKey, unsubscribeManager);
-      } catch (e) { }
-    }
+    const useRealTimeFeed = isSupportedInterval;
 
     if (useRealTimeFeed) {
       this.setupBinanceFeed(subKey, cleanTicker, upperTicker, binanceInterval, period, callback);
-    } else if (!useManagerFeed) {
+    } else {
       this.setupSimulatedFeed(subKey, symbol, period, intervalMs, callback);
     }
   }
@@ -3300,6 +3570,8 @@ class CustomDatafeed {
         low: Number(item[3]),
         close: Number(item[4]),
         volume: Number(item[5]),
+        buyVolume: Number(item[9]) || 0,
+        sellVolume: Math.max(0, Number(item[5]) - (Number(item[9]) || 0)),
       }));
       const rawTickerPenBars = isAggregatedPeriod(period)
         ? aggregateBars(rawDataBars, getTargetPeriodMs(period))
@@ -3391,6 +3663,8 @@ class CustomDatafeed {
           low: Number(item[3]),
           close: Number(item[4]),
           volume: Number(item[5]),
+          buyVolume: Number(item[9]) || 0,
+          sellVolume: Math.max(0, Number(item[5]) - (Number(item[9]) || 0)),
         }));
         saveCandlesToIndexedDB(cacheKey, oldBars);
         if (olderPage.length < HISTORY_PAGE_SIZE) break;
@@ -3497,57 +3771,6 @@ class CustomDatafeed {
     symbol: SymbolInfo, period: Period
   ): Promise<TickerPenData[]> {
     try {
-      // Resolve routing for every history request.  The native Binance path is
-      // only valid for the untouched, separate crypto connection.
-      const managerMode = marketDatafeedManager.getMode();
-      const managerSettings = marketDatafeedManager.getSettings();
-      const market = ((symbol as any).market || marketDatafeedManager.detectMarket(tickerStr)) as MarketCategory;
-      const marketConfig = managerSettings.separate[market];
-      const hasCustomCryptoConnection = market === 'crypto' && managerMode === 'separate' && Boolean(
-        marketConfig?.customHandler ||
-        (marketConfig?.restUrl && !marketConfig.restUrl.includes('binance.com')) ||
-        (marketConfig?.wsUrl && !marketConfig.wsUrl.includes('stream.binance.com'))
-      );
-      const useManagerHistory = managerMode === 'unified' || market !== 'crypto' || hasCustomCryptoConnection;
-
-      if (useManagerHistory) {
-        try {
-        const customCandles = await marketDatafeedManager.getHistoryKLineData({
-          symbol: symbol || tickerStr,
-          period: activePeriod,
-          from: _from,
-          to: requestedEndTime || _to,
-          limit: HISTORY_PAGE_SIZE
-        });
-        if (Array.isArray(customCandles) && customCandles.length > 0) {
-          const rawDataBars = customCandles.map(item => ({
-            timestamp: Number(item.timestamp),
-            open: Number(item.open),
-            high: Number(item.high),
-            low: Number(item.low),
-            close: Number(item.close),
-            volume: Number(item.volume || 0),
-          }));
-          const rawTickerPenBars = isAggregatedPeriod(activePeriod)
-            ? aggregateBars(rawDataBars, getTargetPeriodMs(activePeriod))
-            : rawDataBars;
-          this.lastRawData = rawTickerPenBars;
-          this.historyCache.set(cacheKey, rawTickerPenBars);
-          this.isCacheSimulated.set(cacheKey, false);
-          saveCandlesToIndexedDB(cacheKey, rawTickerPenBars);
-          if (this.onSubscribeCallback) this.onSubscribeCallback();
-          return this.formatDataForChart(rawTickerPenBars);
-        }
-        } catch (e) {
-          console.warn('marketDatafeedManager history load error:', e);
-        }
-
-        // Do not leak a non-crypto or unified request to Binance when its
-        // configured provider has no data.  Retain any already-loaded bars so
-        // a transient provider failure does not erase the current chart.
-        return this.formatDataForChart(this.historyCache.get(cacheKey) || []);
-      }
-
       let data: any[] = [];
       const anchorTs = this.savedAnchorInfo?.timestamp || this.savedAnchorTimestamp;
 
@@ -3652,6 +3875,8 @@ class CustomDatafeed {
                   low: Number(item[3]),
                   close: Number(item[4]),
                   volume: Number(item[5]),
+                  buyVolume: Number(item[9]) || 0,
+                  sellVolume: Math.max(0, Number(item[5]) - (Number(item[9]) || 0)),
                 }));
                 // Save to IndexedDB storage
                 saveCandlesToIndexedDB(cacheKey, oldBars);
@@ -3665,7 +3890,7 @@ class CustomDatafeed {
         })();
       }
 
-      // ─── Auto-detect precision from raw API response strings ───
+      // â”€â”€â”€ Auto-detect precision from raw API response strings â”€â”€â”€
       // Binance tickerpen data returns prices as strings (e.g., "96541.01000000").
       // By stripping trailing zeros, we get the exchange's actual tick precision.
       // This works universally for any symbol type.
@@ -3698,6 +3923,8 @@ class CustomDatafeed {
         low: Number(item[3]),
         close: Number(item[4]),
         volume: Number(item[5]),
+        buyVolume: Number(item[9]) || 0,
+        sellVolume: Math.max(0, Number(item[5]) - (Number(item[9]) || 0)),
       }));
       const rawTickerPenBars = isAggregatedPeriod(activePeriod)
         ? aggregateBars(rawDataBars, getTargetPeriodMs(activePeriod))
@@ -3751,6 +3978,9 @@ class CustomDatafeed {
       }
       if (this.onNetworkStatusChangeCallback) {
         this.onNetworkStatusChangeCallback({ isError: false });
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('refresh-volume-footprint-data', { detail: { immediate: true } }));
       }
       return this.formatDataForChart(this.lastRawData);
     } catch (err: any) {
@@ -3856,6 +4086,8 @@ class CustomDatafeed {
           low: Number(item[3]),
           close: Number(item[4]),
           volume: Number(item[5]),
+          buyVolume: Number(item[9]) || 0,
+          sellVolume: Math.max(0, Number(item[5]) - (Number(item[9]) || 0)),
         }));
         const rawTickerPenBars = isAggregatedPeriod(activePeriod)
           ? aggregateBars(rawDataBars, getTargetPeriodMs(activePeriod))
@@ -3890,16 +4122,66 @@ class CustomDatafeed {
   }
 }
 
-const CustomNumberAdjuster = ({ value, min, max, step, onChange }: {
+const WheelLevelInput = ({
+  value,
+  enabled = true,
+  step = 0.05,
+  width = '74px',
+  fontSize = '13px',
+  padding = '4px 8px',
+  onChange,
+}: {
+  value: number;
+  enabled?: boolean;
+  step?: number;
+  width?: string;
+  fontSize?: string;
+  padding?: string;
+  onChange: (val: number) => void;
+}) => {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const valRef = useRef(value);
+  valRef.current = value;
+
+  useWheelNumberStep(inputRef, (dir, shiftKey) => {
+    const mult = shiftKey ? 5 : 1;
+    const raw = (Number.isFinite(valRef.current) ? valRef.current : 0) + dir * step * mult;
+    onChange(parseFloat(raw.toFixed(4)));
+  });
+
+  return (
+    <input
+      ref={inputRef}
+      type="number"
+      step="any"
+      value={value}
+      onChange={(e) => onChange(parseFloat(e.target.value) || 0)}
+      style={{
+        width,
+        backgroundColor: '#161922',
+        border: '1px solid #2a2e39',
+        borderRadius: '6px',
+        color: enabled ? '#d1d4dc' : '#6b7280',
+        fontSize,
+        padding,
+        outline: 'none'
+      }}
+    />
+  );
+};
+
+const CustomNumberAdjuster = ({ value, min, max, step, width = '90px', onChange }: {
   value: number;
   min?: number;
   max?: number;
   step: number;
+  width?: number | string;
   onChange: (val: number) => void;
 }) => {
   const timeoutRef = useRef<any>(null);
   const intervalRef = useRef<any>(null);
   const valueRef = useRef(value);
+  const containerRef = useRef<HTMLDivElement>(null);
 
   // Keep valueRef in sync so callbacks can access latest value
   useEffect(() => {
@@ -3919,8 +4201,13 @@ const CustomNumberAdjuster = ({ value, min, max, step, onChange }: {
       newVal = Math.round(newVal);
     }
 
+    valueRef.current = newVal;
     onChange(newVal);
   };
+
+  useWheelNumberStep(containerRef, (dir) => {
+    adjustValue(dir > 0);
+  });
 
   const startAdjust = (e: React.MouseEvent | React.TouchEvent, isUp: boolean) => {
     e.preventDefault();
@@ -3968,18 +4255,23 @@ const CustomNumberAdjuster = ({ value, min, max, step, onChange }: {
   };
 
   return (
-    <div style={{
-      display: 'flex',
-      alignItems: 'center',
-      position: 'relative',
-      backgroundColor: '#131722',
-      border: '1px solid #2a2e39',
-      borderRadius: '6px',
-      width: '90px',
-      height: '30px',
-      boxSizing: 'border-box',
-      overflow: 'hidden'
-    }}>
+    <div
+      ref={containerRef}
+      className="custom-number-adjuster"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        position: 'relative',
+        backgroundColor: '#131722',
+        border: '1px solid #2a2e39',
+        borderRadius: '6px',
+        width: typeof width === 'number' ? `${width}px` : width,
+        height: '30px',
+        boxSizing: 'border-box',
+        overflow: 'hidden',
+        flexShrink: 0
+      }}
+    >
       <style>{`
         .custom-number-input::-webkit-outer-spin-button,
         .custom-number-input::-webkit-inner-spin-button {
@@ -4099,6 +4391,7 @@ const CustomPositionNumericAdjuster = ({
   const intervalRef = useRef<any>(null);
   const valueRef = useRef(value);
   const isFocusedRef = useRef(false);
+  const posContainerRef = useRef<HTMLDivElement>(null);
 
   const getConvRate = () => {
     return useConversion && typeof window !== 'undefined' ? ((window as any).__currency_conversion_rate__ || 1) : 1;
@@ -4135,6 +4428,10 @@ const CustomPositionNumericAdjuster = ({
     setInputValue(formatDisplay(nativeVal));
     onChange(nativeVal);
   };
+
+  useWheelNumberStep(posContainerRef, (dir) => {
+    adjustValue(dir > 0);
+  });
 
   const startAdjust = (e: React.MouseEvent | React.TouchEvent, isUp: boolean) => {
     e.preventDefault();
@@ -4214,18 +4511,22 @@ const CustomPositionNumericAdjuster = ({
   };
 
   return (
-    <div style={{
-      display: 'flex',
-      alignItems: 'center',
-      position: 'relative',
-      backgroundColor: '#1c2030',
-      border: '1px solid #2a2e39',
-      borderRadius: '4px',
-      width: width,
-      height: '26px',
-      boxSizing: 'border-box',
-      overflow: 'hidden'
-    }}>
+    <div
+      ref={posContainerRef}
+      className="custom-number-adjuster"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        position: 'relative',
+        backgroundColor: '#1c2030',
+        border: '1px solid #2a2e39',
+        borderRadius: '4px',
+        width: width,
+        height: '26px',
+        boxSizing: 'border-box',
+        overflow: 'hidden'
+      }}
+    >
       <input
         type="text"
         inputMode="decimal"
@@ -4341,11 +4642,13 @@ function getActivePeriodFallback(): Period {
 export default function TickerPenProWidget({
   idx,
   symbol,
+  chartType: initialChartType,
   onSymbolChange,
   styles,
   layout,
   onLayoutChange,
   drawingBarVisible = true,
+  customBarsEnabled = false,
   headerVisible = true,
   isActive = false,
   positions,
@@ -4355,9 +4658,25 @@ export default function TickerPenProWidget({
   onModifyTP,
   onModifySL
 }: TickerPenProWidgetProps) {
-  if (typeof window !== 'undefined') {
+  if (typeof window !== 'undefined' && (isActive || idx === 0 || idx === undefined)) {
     (window as any).__chart_styles__ = styles;
   }
+  const stylesRef = useRef(styles);
+  useEffect(() => {
+    stylesRef.current = styles;
+  }, [styles]);
+  const paneIdx = idx ?? 0;
+  const [layoutSyncState, setLayoutSyncState] = useState<LayoutSyncState>(() => getLayoutSyncState());
+  useEffect(() => subscribeLayoutSync(setLayoutSyncState), []);
+  const changePeriodFnRef = useRef<((p: Period) => void) | null>(null);
+  const currentPeriodBtnRef = useRef<HTMLButtonElement | null>(null);
+  const syncStarredBtnsFnRef = useRef<(() => void) | null>(null);
+  const updateActiveDataFnRef = useRef<((d: any) => void) | null>(null);
+  const isSyncingPeriodRef = useRef(false);
+  const isSyncingIndicatorRef = useRef(false);
+  const isSyncingCrosshairRef = useRef(false);
+  const isSyncingViewportRef = useRef(false);
+  const emitViewportSyncFnRef = useRef<(() => void) | null>(null);
   const storageKey = idx !== undefined ? `chart_selected_period_${idx}` : 'chart_selected_period_default';
   const containerRef = useRef<HTMLDivElement>(null);
   const chartInstanceRef = useRef<TickerPenPro | null>(null);
@@ -4374,8 +4693,12 @@ export default function TickerPenProWidget({
   }>({
     undoStack: [],
     redoStack: [],
-    currentSnapshot: null,
+    currentSnapshot: [],
   });
+  const isRestoringHistoryRef = useRef(false);
+  const isPointerDownOnChartRef = useRef(false);
+  const suppressHistorySaveUntilRef = useRef(0);
+  const saveHistoryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Zoom History State per widget (like undo/redo, each layout panel gets its own stack)
   const zoomHistoryRef = useRef<any[]>([]);
@@ -4383,92 +4706,247 @@ export default function TickerPenProWidget({
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
+  useEffect(() => {
+    const bar = periodBarRef.current;
+    if (!bar) return;
+    const syncHistoryButton = (selector: string, enabled: boolean) => {
+      const button = bar.querySelector<HTMLElement>(selector);
+      if (!button) return;
+      const isLight = isLightChrome();
+      button.style.opacity = enabled ? '1' : '0.35';
+      button.style.color = enabled ? (isLight ? '#131722' : '#d1d4dc') : (isLight ? '#5d606b' : '#787b86');
+      button.style.cursor = enabled ? 'pointer' : 'default';
+      button.setAttribute('aria-disabled', String(!enabled));
+    };
+    const syncAll = () => {
+      syncHistoryButton('.custom-undo-btn', canUndo);
+      syncHistoryButton('.custom-redo-btn', canRedo);
+    };
+    syncAll();
+    return subscribeChromeTheme(syncAll);
+  }, [canUndo, canRedo]);
+
+  const isTrackedHistoryOverlay = (o: any) => (
+    !!o &&
+    !!o.id &&
+    !isInternalHistoryOverlay(o) &&
+    o.name !== '' &&
+    !(typeof o.isDrawing === 'function' && o.isDrawing())
+  );
+
+  const cloneHistoryValue = <T,>(val: T): T => (
+    val === undefined ? undefined as T : JSON.parse(JSON.stringify(val))
+  );
+
+  const canonicalSerialize = (value: unknown): string => {
+    const sortKeys = (v: unknown): unknown => {
+      if (Array.isArray(v)) return v.map(sortKeys);
+      if (v && typeof v === 'object') {
+        const sorted: Record<string, unknown> = {};
+        Object.keys(v as Record<string, unknown>).sort().forEach((k) => {
+          const item = (v as Record<string, unknown>)[k];
+          if (item !== undefined) sorted[k] = sortKeys(item);
+        });
+        return sorted;
+      }
+      return v;
+    };
+    return JSON.stringify(sortKeys(value));
+  };
+
+  const resolveSnapshotZLevel = (o: any): number => {
+    const z = typeof o?.zLevel === 'number' ? o.zLevel : 0;
+    // TickerPen transiently elevates hovered overlays to MAX_SAFE_INTEGER while storing real zLevel in getPrevZLevel()
+    if (z === Number.MAX_SAFE_INTEGER && typeof o?.getPrevZLevel === 'function') {
+      const prevZ = o.getPrevZLevel();
+      if (typeof prevZ === 'number' && prevZ !== Number.MAX_SAFE_INTEGER) return prevZ;
+    }
+    return z;
+  };
+
   const getDrawingsSnapshot = (chart: any) => {
     if (!chart || typeof chart.getOverlays !== 'function') return [];
-    return chart.getOverlays()
-      .filter((o: any) => o.id && o.name !== 'future-time-scale')
+    return (chart.getOverlays() || [])
+      .filter(isTrackedHistoryOverlay)
       .map((o: any) => ({
         id: o.id,
         name: o.name,
-        points: o.points ? o.points.map((p: any) => ({ ...p })) : [],
-        styles: o.styles ? JSON.parse(JSON.stringify(o.styles)) : undefined,
-        lock: o.lock,
-        visible: o.visible,
-        extendData: o.extendData ? JSON.parse(JSON.stringify(o.extendData)) : undefined,
-        mode: o.mode
-      }));
+        zLevel: resolveSnapshotZLevel(o),
+        points: Array.isArray(o.points) ? o.points.map((p: any) => cloneHistoryValue(p)) : [],
+        styles: o.styles ? cloneHistoryValue(o.styles) : undefined,
+        lock: Boolean(o.lock),
+        visible: o.visible !== false,
+        extendData: o.extendData ? cloneHistoryValue(o.extendData) : undefined
+      }))
+      // Sort canonically so hover-induced _sortOverlays() shuffles never create phantom diffs
+      .sort((a: any, b: any) => (a.zLevel - b.zLevel) || String(a.id).localeCompare(String(b.id)));
   };
 
+  const resetHistoryBaseline = (chart?: any) => {
+    if (saveHistoryTimerRef.current) {
+      clearTimeout(saveHistoryTimerRef.current);
+      saveHistoryTimerRef.current = null;
+    }
+    const baseline = chart ? getDrawingsSnapshot(chart) : [];
+    historyStateRef.current.undoStack = [];
+    historyStateRef.current.redoStack = [];
+    historyStateRef.current.currentSnapshot = baseline;
+    setCanUndo(false);
+    setCanRedo(false);
+  };
+
+  const isHistorySaveBlocked = () => (
+    !isActive ||
+    isRestoringHistoryRef.current ||
+    isPointerDownOnChartRef.current ||
+    Boolean((window as any).__is_freehand_painting__) ||
+    Date.now() < suppressHistorySaveUntilRef.current
+  );
+
   const saveHistoryState = () => {
-    if (!isActive) return;
+    if (isHistorySaveBlocked()) return;
     const activeChart = getCoreChart();
     if (!activeChart || typeof activeChart.getOverlays !== 'function') return;
 
-    // Skip saving history if a drawing is currently in progress
-    const overlays = activeChart.getOverlays() || [];
-    const hasInProgress = overlays.some((o: any) => typeof o.isDrawing === 'function' && o.isDrawing());
-    if (hasInProgress) return;
-
+    // getDrawingsSnapshot ignores in-progress overlays via isTrackedHistoryOverlay, so Stay-in-Drawing mode still records completed drawings
     const newSnapshot = getDrawingsSnapshot(activeChart);
-    const lastState = historyStateRef.current.currentSnapshot;
+    const lastState = historyStateRef.current.currentSnapshot ?? [];
 
-    if (lastState && JSON.stringify(newSnapshot) === JSON.stringify(lastState)) return;
+    if (canonicalSerialize(newSnapshot) === canonicalSerialize(lastState)) return;
 
-    if (lastState) {
-      historyStateRef.current.undoStack.push(lastState);
-      if (historyStateRef.current.undoStack.length > 50) {
-        historyStateRef.current.undoStack.shift();
-      }
+    historyStateRef.current.undoStack.push(cloneHistoryValue(lastState));
+    if (historyStateRef.current.undoStack.length > 50) {
+      historyStateRef.current.undoStack.shift();
     }
     historyStateRef.current.currentSnapshot = newSnapshot;
-    historyStateRef.current.redoStack = []; // Clear redo stack on new action
+    historyStateRef.current.redoStack = []; // Clear redo stack on genuine new action
 
     setCanUndo(historyStateRef.current.undoStack.length > 0);
     setCanRedo(false);
+    debouncedSaveDrawings();
+  };
+
+  const scheduleSaveHistoryState = (delay = 60) => {
+    if (isHistorySaveBlocked()) return;
+    if (saveHistoryTimerRef.current) clearTimeout(saveHistoryTimerRef.current);
+    saveHistoryTimerRef.current = setTimeout(() => {
+      saveHistoryTimerRef.current = null;
+      saveHistoryState();
+    }, delay);
+  };
+
+  const finalizeRestoredOverlay = (chart: any, overlayId?: string) => {
+    const coreChart = (chart as any)?._chartApi || chart;
+    const store = coreChart?._chartStore || (chart as any)?._chartStore;
+    const progressInfo = store?.getProgressOverlayInfo?.();
+    if (progressInfo?.overlay && (!overlayId || progressInfo.overlay.id === overlayId)) {
+      try {
+        progressInfo.overlay.forceComplete?.();
+        store.progressOverlayComplete?.();
+      } catch (e) {}
+    }
   };
 
   const restoreDrawingsSnapshot = (chart: any, snapshot: any[]) => {
     if (!chart || typeof chart.getOverlays !== 'function') return;
 
-    // 1. Remove all current overlays (excluding future-time-scale)
-    const currentOverlays = chart.getOverlays() || [];
-    currentOverlays.forEach((o: any) => {
-      if (o.id && o.name !== 'future-time-scale') {
-        chart.removeOverlay({ id: o.id });
-      }
-    });
+    if (saveHistoryTimerRef.current) {
+      clearTimeout(saveHistoryTimerRef.current);
+      saveHistoryTimerRef.current = null;
+    }
+    isRestoringHistoryRef.current = true;
+    suppressHistorySaveUntilRef.current = Date.now() + 250;
+    (chart as any).__is_restoring_history__ = true;
 
-    // 2. Re-create overlays from the snapshot
-    snapshot.forEach((o: any) => {
-      chart.createOverlay({
-        id: o.id,
-        name: o.name,
-        points: o.points,
-        styles: o.styles,
-        lock: o.lock,
-        visible: o.visible,
-        extendData: o.extendData,
-        mode: o.mode
+    try {
+      // Close any open per-drawing popovers/modals that could reference replaced overlays
+      window.dispatchEvent(new CustomEvent('close-text-settings', { detail: {} }));
+      window.dispatchEvent(new CustomEvent('close-fib-settings', { detail: {} }));
+      window.dispatchEvent(new CustomEvent('close-position-settings', { detail: {} }));
+      window.dispatchEvent(new CustomEvent('close-table-toolbar', { detail: {} }));
+      window.dispatchEvent(new CustomEvent('close-drawing-toolbar', { detail: {} }));
+
+      // 1. Remove all current user overlays (excluding internal overlays)
+      const currentOverlays = chart.getOverlays() || [];
+      currentOverlays.forEach((o: any) => {
+        if (o.id && !isInternalHistoryOverlay(o)) {
+          chart.removeOverlay({ id: o.id });
+        }
       });
-    });
+
+      // 2. Re-create overlays from deep clones with exact zLevel & current magnet mode
+      const currentMode = (typeof window !== 'undefined' && (window as any).__magnet_mode__) || 'normal';
+      const sortedSnapshot = [...snapshot].sort((a, b) => (Number(a.zLevel) || 0) - (Number(b.zLevel) || 0));
+      sortedSnapshot.forEach((o: any) => {
+        const zLevel = typeof o.zLevel === 'number' ? o.zLevel : 0;
+        chart.createOverlay({
+          id: o.id,
+          name: o.name,
+          zLevel,
+          points: Array.isArray(o.points) ? o.points.map((p: any) => cloneHistoryValue(p)) : [],
+          styles: o.styles ? cloneHistoryValue(o.styles) : undefined,
+          lock: Boolean(o.lock),
+          visible: o.visible !== false,
+          extendData: o.extendData ? cloneHistoryValue(o.extendData) : undefined,
+          mode: currentMode
+        });
+        finalizeRestoredOverlay(chart, o.id);
+        const restoredOv = chart.getOverlays?.()?.find?.((ov: any) => ov?.id === o.id);
+        restoredOv?.setPrevZLevel?.(zLevel);
+      });
+
+      const coreChart = (chart as any)._chartApi || chart;
+      const store = coreChart?._chartStore || (chart as any)?._chartStore;
+      if (store && typeof store._sortOverlays === 'function') {
+        try { store._sortOverlays(); } catch (e) {}
+      }
+      if (typeof chart.updatePane === 'function') chart.updatePane(1);
+      if (typeof chart.invalidate === 'function') chart.invalidate();
+
+      historyStateRef.current.currentSnapshot = getDrawingsSnapshot(chart);
+      window.dispatchEvent(new CustomEvent('update-layer-panel'));
+      debouncedSaveDrawings();
+    } finally {
+      (chart as any).__is_restoring_history__ = false;
+      isRestoringHistoryRef.current = false;
+    }
   };
 
   const handleUndo = () => {
     const activeChart = getCoreChart();
-    if (!activeChart || historyStateRef.current.undoStack.length === 0) return;
+    if (!activeChart) return;
 
-    const previousState = historyStateRef.current.undoStack.pop()!;
-    const currentState = historyStateRef.current.currentSnapshot;
-
-    if (currentState) {
-      historyStateRef.current.redoStack.push(currentState);
+    const coreChart = (activeChart as any)?._chartApi || activeChart;
+    const store = coreChart?._chartStore || (activeChart as any)?._chartStore;
+    const progressOverlay = store?.getProgressOverlayInfo?.()?.overlay;
+    if (
+      progressOverlay &&
+      typeof progressOverlay.isDrawing === 'function' &&
+      progressOverlay.isDrawing() &&
+      !(typeof progressOverlay.isStart === 'function' && progressOverlay.isStart())
+    ) {
+      // Step back an in-progress multi-point placement without polluting history stacks or deleting prior drawings
+      const curStep = typeof progressOverlay.currentStep === 'number' ? progressOverlay.currentStep : 2;
+      const nextStep = Math.max(1, curStep - 1);
+      progressOverlay.currentStep = nextStep;
+      if (Array.isArray(progressOverlay.points)) {
+        progressOverlay.points = progressOverlay.points.slice(0, Math.max(0, nextStep - 1));
+      }
+      if (typeof activeChart.updatePane === 'function') activeChart.updatePane(1);
+      if (typeof activeChart.invalidate === 'function') activeChart.invalidate();
+      return;
     }
 
-    historyStateRef.current.currentSnapshot = previousState;
+    if (historyStateRef.current.undoStack.length === 0) return;
+
+    const previousState = historyStateRef.current.undoStack.pop()!;
+    const currentState = getDrawingsSnapshot(activeChart);
+
+    historyStateRef.current.redoStack.push(cloneHistoryValue(currentState));
     restoreDrawingsSnapshot(activeChart, previousState);
 
     setCanUndo(historyStateRef.current.undoStack.length > 0);
-    setCanRedo(true);
+    setCanRedo(historyStateRef.current.redoStack.length > 0);
   };
 
   const handleRedo = () => {
@@ -4476,20 +4954,63 @@ export default function TickerPenProWidget({
     if (!activeChart || historyStateRef.current.redoStack.length === 0) return;
 
     const nextState = historyStateRef.current.redoStack.pop()!;
-    const currentState = historyStateRef.current.currentSnapshot;
+    const currentState = getDrawingsSnapshot(activeChart);
 
-    if (currentState) {
-      historyStateRef.current.undoStack.push(currentState);
-    }
-
-    historyStateRef.current.currentSnapshot = nextState;
+    historyStateRef.current.undoStack.push(cloneHistoryValue(currentState));
     restoreDrawingsSnapshot(activeChart, nextState);
 
-    setCanUndo(true);
+    setCanUndo(historyStateRef.current.undoStack.length > 0);
     setCanRedo(historyStateRef.current.redoStack.length > 0);
   };
 
+  const [chromeTheme, setChromeTheme] = useState<'light' | 'dark'>(() => (isLightChrome() ? 'light' : 'dark'));
+  const isLightChromeMode = chromeTheme === 'light';
+  const portalContainer = usePortalContainer();
   const [activeData, setActiveData] = useState<TickerPenData | null>(null);
+  const [liveMarketPrice, setLiveMarketPrice] = useState<number | null>(null);
+  const liveMarketPriceRef = useRef<number | null>(null);
+  const symbolRef = useRef<string>(symbol);
+  useEffect(() => {
+    symbolRef.current = symbol;
+  }, [symbol]);
+  const lastEvaluatedTickRef = useRef<{ symbol: string; price: number; barTs?: number } | null>(null);
+  const lastHoveredPriceRef = useRef<number | null>(null);
+  const [alertModalState, setAlertModalState] = useState<{
+    isOpen: boolean;
+    initialPrice?: number | null;
+    initialDrawing?: AlertDrawingRef | null;
+    initialIndicator?: AlertIndicatorRef | null;
+    editingAlert?: PriceAlert | null;
+  }>({ isOpen: false });
+  const [alertsDrawerOpen, setAlertsDrawerOpen] = useState<boolean>(false);
+  const activeAlertsCountRef = useRef<number>(0);
+
+  const updateLiveMarketPrice = (
+    nextPrice: unknown,
+    barCtx?: { candle?: any; source?: 'live' | 'replay' }
+  ) => {
+    const num = Number(nextPrice);
+    if (!Number.isFinite(num)) return;
+    const activeSym = (chartInstanceRef.current?.getSymbol?.()?.ticker || symbolRef.current || 'BTCUSDT').toUpperCase();
+    const prevTick = lastEvaluatedTickRef.current;
+    const barTs = Number(barCtx?.candle?.timestamp ?? 0);
+    const shouldEval =
+      prevTick &&
+      prevTick.symbol === activeSym &&
+      (prevTick.price !== num || (barTs > 0 && prevTick.barTs !== barTs));
+    if (shouldEval) {
+      evaluatePriceAlerts(activeSym, prevTick!.price, num, Date.now(), {
+        candle: barCtx?.candle,
+        interval: currentPeriodRef.current?.text,
+        source: barCtx?.source,
+      });
+    }
+    lastEvaluatedTickRef.current = { symbol: activeSym, price: num, barTs: barTs > 0 ? barTs : prevTick?.barTs };
+    if (num !== liveMarketPriceRef.current) {
+      liveMarketPriceRef.current = num;
+      setLiveMarketPrice(num);
+    }
+  };
   const [logoError, setLogoError] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [selectedCurrency, setSelectedCurrency] = useState('NATIVE');
@@ -4498,21 +5019,45 @@ export default function TickerPenProWidget({
   const [customCursorPos, setCustomCursorPos] = useState<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
+    const cleanups = [
+      subscribeChromeTheme((effective) => setChromeTheme(effective)),
+      subscribeCloseOtherPanels('currency', 'menu', () => {
+        setShowCurrencyDropdown(false);
+        setCurrencySearchQuery('');
+      }),
+      subscribeCloseOtherPanels('symbol-search', 'modal', () => setShowSymbolSearchModal(false)),
+      subscribeCloseOtherPanels('screenshot', 'modal', () => setShowScreenshotModal(false)),
+      subscribeCloseOtherPanels('indicator-settings', 'modal', () => setEditingIndicator(null)),
+    ];
+    return () => cleanups.forEach(fn => fn());
+  }, []);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
     let currentMode = (typeof window !== 'undefined' && (window as any).__active_cursor_mode__) || 'cross';
     let isPointerDown = false;
     let mouseDownPos = { x: 0, y: 0 };
     let isDragThresholdPassed = false;
     let isCanvasDragging = false;
     let isSpaceHeld = false;
+    let isApplyingCursor = false;
 
-    // Force cursor style ONLY on chart canvas elements
+    // Force cursor style ONLY on this pane's chart canvas elements
     const forceCursorOnCanvases = (cursorValue: string) => {
-      const canvases = document.querySelectorAll('.ticker-pen-pro canvas, [class*="ticker-pen"] canvas, [class*="k-line-chart"] canvas');
-      canvases.forEach((el: any) => {
-        if (el.style.cursor !== cursorValue) {
-          el.style.setProperty('cursor', cursorValue, 'important');
-        }
-      });
+      if (isApplyingCursor) return;
+      isApplyingCursor = true;
+      try {
+        const canvases = container.querySelectorAll('canvas');
+        canvases.forEach((el: any) => {
+          if (el.style.cursor !== cursorValue) {
+            el.style.setProperty('cursor', cursorValue, 'important');
+          }
+        });
+      } finally {
+        isApplyingCursor = false;
+      }
     };
 
     const getDesiredCursor = (type: 'normal' | 'anchor' | 'drawing' | 'drag', isMouseDown: boolean = false): string => {
@@ -4543,7 +5088,7 @@ export default function TickerPenProWidget({
         }
       } catch (e) { }
 
-      const chart = (window as any).__active_chart_instance__ || coreChartRef.current;
+      const chart = coreChartRef.current || (window as any).__active_chart_instance__;
       const hoverInfo = chart?._chartStore?.getHoverOverlayInfo?.();
       if (hoverInfo && hoverInfo.overlay) {
         const figKey = String(hoverInfo.figureKey || hoverInfo.figure?.key || '');
@@ -4565,14 +5110,17 @@ export default function TickerPenProWidget({
       return 'normal';
     };
 
-    // Mousemove handler that ensures canvas cursor remains correct without affecting UI elements
+    // Mousemove handler that ensures THIS pane's canvas cursor remains correct without affecting other panes or UI elements
     const handleMouseMoveEnforce = (e: MouseEvent) => {
       if ((window as any).__is_position_dragging__) {
         return;
       }
       const target = e.target as HTMLElement | null;
+      if (!target || (!isPointerDown && !container.contains(target))) {
+        return;
+      }
       // If the target is an interactive UI control, side panel, modal, or toolbar, DO NOT touch its cursor
-      if (target && target.closest('button, input, select, textarea, a, [role="button"], .custom-side-tool-panel, .custom-tool-popover-menu, .ticker-pen-pro-period-bar, [class*="modal"], [class*="dialog"], [class*="popover"], [class*="dropdown"], [class*="toolbar"], [class*="settings"], [class*="floating"], [class*="tv-position-"], [class*="tv-sl-"], [class*="tv-tp-"], [class*="tv-ep-"], .tv-position-overlay-container, line, svg')) {
+      if (target.closest('button, input, select, textarea, a, [role="button"], .custom-side-tool-panel, .custom-tool-popover-menu, .ticker-pen-pro-period-bar, [class*="modal"], [class*="dialog"], [class*="popover"], [class*="dropdown"], [class*="toolbar"], [class*="settings"], [class*="floating"], [class*="tv-position-"], [class*="tv-sl-"], [class*="tv-tp-"], [class*="tv-ep-"], .tv-position-overlay-container, line, svg')) {
         return;
       }
       if (isPointerDown && e.buttons > 0 && !isDragThresholdPassed) {
@@ -4582,7 +5130,7 @@ export default function TickerPenProWidget({
           try {
             const activeAnchor = getGlobalActiveDragAnchor();
             const isDraggingAnchor = activeAnchor && activeAnchor.index !== null && activeAnchor.index !== undefined;
-            const chart = (window as any).__active_chart_instance__ || coreChartRef.current;
+            const chart = coreChartRef.current || (window as any).__active_chart_instance__;
             const hoverInfo = chart?._chartStore?.getHoverOverlayInfo?.();
             const figKey = String(hoverInfo?.figureKey || hoverInfo?.figure?.key || '');
             const isHoveringAnchor = figKey.includes('anchor') || figKey.includes('point') || figKey.includes('control');
@@ -4605,7 +5153,10 @@ export default function TickerPenProWidget({
         return;
       }
       const target = e.target as HTMLElement | null;
-      if (target && target.closest('button, input, select, textarea, a, [role="button"], .custom-side-tool-panel, .custom-tool-popover-menu, .ticker-pen-pro-period-bar, [class*="modal"], [class*="dialog"], [class*="popover"], [class*="dropdown"], [class*="toolbar"], [class*="settings"], [class*="floating"], [class*="tv-position-"], [class*="tv-sl-"], [class*="tv-tp-"], [class*="tv-ep-"], .tv-position-overlay-container, line, svg')) {
+      if (!target || !container.contains(target)) {
+        return;
+      }
+      if (target.closest('button, input, select, textarea, a, [role="button"], .custom-side-tool-panel, .custom-tool-popover-menu, .ticker-pen-pro-period-bar, [class*="modal"], [class*="dialog"], [class*="popover"], [class*="dropdown"], [class*="toolbar"], [class*="settings"], [class*="floating"], [class*="tv-position-"], [class*="tv-sl-"], [class*="tv-tp-"], [class*="tv-ep-"], .tv-position-overlay-container, line, svg')) {
         return;
       }
       if (e.button === 0) {
@@ -4616,6 +5167,7 @@ export default function TickerPenProWidget({
     };
 
     const handleGlobalMouseUp = () => {
+      if (!isPointerDown && !isCanvasDragging) return;
       isPointerDown = false;
       isDragThresholdPassed = false;
       if (isCanvasDragging) {
@@ -4627,25 +5179,30 @@ export default function TickerPenProWidget({
       forceCursorOnCanvases(desired);
     };
 
-    // MutationObserver to only intercept canvas style changes
+    // MutationObserver scoped strictly to THIS pane's container (prevents cross-pane cursor loops)
     let observer: MutationObserver | null = null;
     const setupObserver = () => {
-      const chartRoot = document.querySelector('.ticker-pen-pro') || document.querySelector('[class*="ticker-pen"]');
-      if (!chartRoot) return;
+      if (!container) return;
       observer = new MutationObserver((mutations) => {
+        if (isApplyingCursor) return;
         const type = checkHoverState();
         const desiredCursor = getDesiredCursor(type, isCanvasDragging);
-        for (const mutation of mutations) {
-          if (mutation.type === 'attributes' && mutation.attributeName === 'style') {
-            const el = mutation.target as HTMLElement;
-            // Only enforce on canvas elements, never on UI controls
-            if (el.tagName === 'CANVAS' && el.style.cursor !== desiredCursor) {
-              el.style.setProperty('cursor', desiredCursor, 'important');
+        isApplyingCursor = true;
+        try {
+          for (const mutation of mutations) {
+            if (mutation.type === 'attributes' && mutation.attributeName === 'style') {
+              const el = mutation.target as HTMLElement;
+              // Only enforce on canvas elements, never on UI controls
+              if (el.tagName === 'CANVAS' && el.style.cursor !== desiredCursor) {
+                el.style.setProperty('cursor', desiredCursor, 'important');
+              }
             }
           }
+        } finally {
+          isApplyingCursor = false;
         }
       });
-      observer.observe(chartRoot, { attributes: true, attributeFilter: ['style'], subtree: true });
+      observer.observe(container, { attributes: true, attributeFilter: ['style'], subtree: true });
     };
 
     const handleCursorChange = (e: any) => {
@@ -4694,15 +5251,9 @@ export default function TickerPenProWidget({
   const [yAxisContainer, setYAxisContainer] = useState<HTMLElement | null>(null);
   const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
   const [showScreenshotModal, setShowScreenshotModal] = useState(false);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastState, setToastState] = useState<{ message: string; variant: 'buy' | 'sell' | 'success' | 'error' | 'info' } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [showSymbolSearchModal, setShowSymbolSearchModal] = useState(false);
-  const [showMarketConnectionModal, setShowMarketConnectionModal] = useState(false);
-
-  useEffect(() => {
-    const handleOpenMarketModal = () => setShowMarketConnectionModal(true);
-    window.addEventListener('open-market-connection-modal', handleOpenMarketModal);
-    return () => window.removeEventListener('open-market-connection-modal', handleOpenMarketModal);
-  }, []);
 
   const [symbolSearchQuery, setSymbolSearchQuery] = useState('');
   const [activeSearchTab, setActiveSearchTab] = useState<'ALL' | 'CRYPTO' | 'FOREX' | 'STOCK' | 'COMMODITY' | 'INDICES'>('ALL');
@@ -4715,10 +5266,690 @@ export default function TickerPenProWidget({
   const activeTimeframeMsRef = useRef<number>(15 * 60 * 1000);
   const lastHoveredIndexRef = useRef<number | null>(null);
   const navZoomRafRef = useRef<number | null>(null);
+
+  // Bar Replay state & engine
+  const [replayStatus, setReplayStatus] = useState<ReplayStatus>('idle');
+  const [isReplayPlaying, setIsReplayPlaying] = useState(false);
+  const [replaySpeed, setReplaySpeed] = useState<number>(1);
+  const [replayProgress, setReplayProgress] = useState<{
+    index: number;
+    total: number;
+    cutoffTs: number | null;
+  }>({ index: 0, total: 0, cutoffTs: null });
+  const [replayHoverIndicator, setReplayHoverIndicator] = useState<{
+    lineX: number;
+    paneLeft: number;
+    paneTop: number;
+    paneWidth: number;
+    paneHeight: number;
+    timestamp: number;
+    dataIndex: number;
+  } | null>(null);
+
+  const replayStatusRef = useRef<ReplayStatus>('idle');
+  const replayAllRawBarsRef = useRef<TickerPenData[]>([]);
+  const replayCurrentIndexRef = useRef<number>(-1);
+  const replayCutoffTsRef = useRef<number | null>(null);
+  const replayPrevCutRef = useRef<number | null>(null);
+  const replayDragStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  const syncReplayToolbarButton = () => {
+    const bar = periodBarRef.current;
+    if (!bar) return;
+    const isLight = isLightChrome();
+    const divCol = isLight ? '#e0e3eb' : 'rgba(255, 255, 255, 0.08)';
+    bar.querySelectorAll<HTMLElement>('.custom-replay-container .custom-topbar-divider').forEach((d) => {
+      d.style.backgroundColor = divCol;
+    });
+    const btn = bar.querySelector<HTMLButtonElement>('.custom-replay-btn');
+    if (!btn) return;
+    const status = replayStatusRef.current;
+    const isActiveBtn = status !== 'idle';
+    btn.classList.toggle('custom-btn-active', isActiveBtn);
+    btn.setAttribute('aria-pressed', String(isActiveBtn));
+    btn.title = status === 'idle' ? 'Bar Replay' : status === 'selecting' ? 'Cancel Bar Replay Selection' : 'Exit Bar Replay';
+    btn.style.color = isActiveBtn ? '#2962ff' : (isLight ? '#131722' : '#d1d4dc');
+    btn.style.backgroundColor = isActiveBtn
+      ? (isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.18)')
+      : 'transparent';
+  };
+
+  const syncAlertToolbarButtons = () => {
+    const bar = periodBarRef.current;
+    if (!bar) return;
+    const isLight = isLightChrome();
+    const divCol = isLight ? '#e0e3eb' : 'rgba(255, 255, 255, 0.08)';
+    bar.querySelectorAll<HTMLElement>('.custom-alert-container .custom-topbar-divider').forEach((d) => {
+      d.style.backgroundColor = divCol;
+    });
+    const createBtn = bar.querySelector<HTMLButtonElement>('.custom-alert-btn');
+    if (createBtn) {
+      createBtn.style.color = isLight ? '#131722' : '#d1d4dc';
+    }
+    const drawerBtn = bar.querySelector<HTMLButtonElement>('.custom-alerts-drawer-btn');
+    if (drawerBtn) {
+      drawerBtn.style.color = alertsDrawerOpen ? '#2962ff' : (isLight ? '#131722' : '#d1d4dc');
+      drawerBtn.style.backgroundColor = alertsDrawerOpen
+        ? (isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.18)')
+        : 'transparent';
+      const badge = drawerBtn.querySelector<HTMLElement>('.custom-alerts-count-badge');
+      if (badge) {
+        const count = activeAlertsCountRef.current;
+        badge.textContent = count > 99 ? '99+' : String(count);
+        badge.style.display = count > 0 ? 'inline-flex' : 'none';
+      }
+    }
+  };
+
+  useEffect(() => {
+    const unsubAlerts = subscribeAlerts((list) => {
+      activeAlertsCountRef.current = list.filter((a) => a.status === 'active').length;
+      syncAlertToolbarButtons();
+    });
+    const unsubTheme = subscribeChromeTheme(syncAlertToolbarButtons);
+    const handleOpenCreateAlert = (e: Event) => {
+      if (layout && layout !== '1' && !isActive) return;
+      const detail = (e as CustomEvent<{ price?: number; drawing?: AlertDrawingRef; indicator?: AlertIndicatorRef }>).detail;
+      const fallbackPrice =
+        detail?.drawing || detail?.indicator
+          ? liveMarketPriceRef.current
+          : lastHoveredPriceRef.current ?? liveMarketPriceRef.current;
+      setAlertModalState({
+        isOpen: true,
+        initialPrice: detail?.price ?? fallbackPrice,
+        initialDrawing: detail?.drawing ?? null,
+        initialIndicator: detail?.indicator ?? null,
+        editingAlert: null,
+      });
+    };
+    const handleToggleDrawer = () => {
+      if (layout && layout !== '1' && !isActive) return;
+      setAlertsDrawerOpen((prev) => !prev);
+    };
+    window.addEventListener('open-create-alert', handleOpenCreateAlert);
+    window.addEventListener('toggle-alerts-drawer', handleToggleDrawer);
+    syncAlertToolbarButtons();
+    return () => {
+      unsubAlerts();
+      unsubTheme();
+      window.removeEventListener('open-create-alert', handleOpenCreateAlert);
+      window.removeEventListener('toggle-alerts-drawer', handleToggleDrawer);
+    };
+  }, [alertsDrawerOpen, layout, isActive]);
+
+  useEffect(() => {
+    replayStatusRef.current = replayStatus;
+    syncReplayToolbarButton();
+    return subscribeChromeTheme(syncReplayToolbarButton);
+  }, [replayStatus]);
+
+  const collectAvailableRawBars = (): TickerPenData[] => {
+    const coreChart = getCoreChart();
+    const df = datafeedRef.current as any;
+    const sym = chartInstanceRef.current?.getSymbol?.()?.ticker || symbol;
+    const pText = currentPeriodRef.current?.text || '';
+    const cacheKey = `${sym}_${pText}`;
+    const cached = df?.historyCache?.get?.(cacheKey) || [];
+    const fallbackList = typeof coreChart?.getDataList === 'function' ? coreChart.getDataList() : [];
+    const hasExplicitRaw =
+      (coreChart?.__last_raw_data__?.length || 0) > 0 ||
+      (lastRawDataRef.current?.length || 0) > 0 ||
+      (df?.lastRawData?.length || 0) > 0 ||
+      cached.length > 0;
+
+    return mergeAndSortReplayBars<TickerPenData>([
+      coreChart?.__last_raw_data__,
+      lastRawDataRef.current,
+      df?.lastRawData,
+      cached,
+      hasExplicitRaw ? [] : fallbackList,
+    ]);
+  };
+
+  const applyReplayRawSliceToChart = (rawSlice: TickerPenData[], preserveRightDiff?: number) => {
+    const coreChart = getCoreChart() as any;
+    if (!coreChart || rawSlice.length === 0) return;
+
+    lastRawDataRef.current = rawSlice;
+    coreChart.__last_raw_data__ = rawSlice;
+
+    const chartStore = typeof coreChart.getChartStore === 'function' ? coreChart.getChartStore() : coreChart._chartStore;
+    if (chartStore) {
+      chartStore.__latest_live_price__ = undefined;
+      chartStore.__latest_live_data__ = undefined;
+    }
+    coreChart.__latest_live_price__ = undefined;
+    coreChart.__latest_live_data__ = undefined;
+
+    if (preserveRightDiff !== undefined && Number.isFinite(preserveRightDiff)) {
+      coreChart.__user_panned_bar_count__ = preserveRightDiff;
+    }
+    coreChart.__target_historical_timestamp__ = null;
+
+    const isHA = chartTypeRef.current === 'heikin_ashi';
+    const displayData = isHA ? transformToHeikinAshi(rawSlice) : rawSlice;
+
+    if (typeof coreChart.applyNewData === 'function') {
+      coreChart.__replay_internal_update__ = true;
+      try {
+        coreChart.applyNewData(displayData, true);
+      } finally {
+        coreChart.__replay_internal_update__ = false;
+      }
+    }
+
+    if (rawSlice.length > 0) {
+      updateLiveMarketPrice(rawSlice[rawSlice.length - 1]?.close);
+    }
+    if (!isHoveringRef.current && displayData.length > 0) {
+      setActiveData(displayData[displayData.length - 1]);
+    }
+  };
+
+  const enterReplaySelectingMode = () => {
+    const coreChart = getCoreChart() as any;
+    if (!coreChart) return;
+    announcePanelOpen('replay', 'menu');
+    setIsReplayPlaying(false);
+
+    const comingFromActive = replayStatusRef.current === 'active';
+    replayPrevCutRef.current = comingFromActive ? replayCutoffTsRef.current : null;
+
+    const fullBars = mergeAndSortReplayBars<TickerPenData>([
+      replayAllRawBarsRef.current,
+      collectAvailableRawBars(),
+    ]);
+    if (fullBars.length === 0) {
+      showToast('Chart data is still loading for Replay');
+      return;
+    }
+
+    let preservedRightDiff: number | undefined;
+    if (comingFromActive) {
+      const chartStore = typeof coreChart.getChartStore === 'function' ? coreChart.getChartStore() : coreChart._chartStore;
+      const timeScaleStore = typeof chartStore?.getTimeScaleStore === 'function' ? chartStore.getTimeScaleStore() : chartStore?._timeScaleStore;
+      const prevDiff = typeof timeScaleStore?.getLastBarRightSideDiffBarCount === 'function'
+        ? timeScaleStore.getLastBarRightSideDiffBarCount()
+        : undefined;
+      if (typeof prevDiff === 'number' && replayCurrentIndexRef.current >= 0) {
+        const hiddenFutureCount = Math.max(0, (fullBars.length - 1) - replayCurrentIndexRef.current);
+        preservedRightDiff = prevDiff - hiddenFutureCount;
+      }
+    }
+
+    replayAllRawBarsRef.current = fullBars;
+    coreChart.__replay_selecting__ = true;
+    coreChart.__replay_mode__ = false;
+
+    if (comingFromActive) {
+      applyReplayRawSliceToChart(fullBars, preservedRightDiff);
+    }
+
+    replayStatusRef.current = 'selecting';
+    setReplayHoverIndicator(null);
+    setReplayStatus('selecting');
+  };
+
+  const commitReplayCutAtIndex = (rawIndex: number) => {
+    const coreChart = getCoreChart() as any;
+    const allBars = replayAllRawBarsRef.current;
+    if (!coreChart || allBars.length === 0) return;
+
+    const idx = Math.max(0, Math.min(allBars.length - 1, Math.round(rawIndex)));
+    const sliced = allBars.slice(0, idx + 1);
+    const cutoffTs = Number(sliced[sliced.length - 1].timestamp);
+
+    const chartStore = typeof coreChart.getChartStore === 'function' ? coreChart.getChartStore() : coreChart._chartStore;
+    const timeScaleStore = typeof chartStore?.getTimeScaleStore === 'function' ? chartStore.getTimeScaleStore() : chartStore?._timeScaleStore;
+    const visRange = typeof timeScaleStore?.getVisibleRange === 'function' ? timeScaleStore.getVisibleRange() : null;
+    const visSpan = visRange && Number.isFinite(visRange.to - visRange.from)
+      ? Math.max(12, visRange.to - visRange.from)
+      : 80;
+    const targetRightDiff = visRange && Number.isFinite(visRange.to) && visRange.to > idx
+      ? Math.max(10, Math.round(visRange.to - idx))
+      : Math.max(12, Math.min(35, Math.round(visSpan * 0.28)));
+
+    setIsReplayPlaying(false);
+    replayPrevCutRef.current = null;
+    replayCurrentIndexRef.current = idx;
+    replayCutoffTsRef.current = cutoffTs;
+    coreChart.__replay_selecting__ = false;
+    coreChart.__replay_mode__ = true;
+    coreChart.__replay_filter_apply_new_data__ = (incomingBars: TickerPenData[]) => {
+      const activeCutoff = replayCutoffTsRef.current;
+      if (activeCutoff === null || !Array.isArray(incomingBars) || incomingBars.length === 0) {
+        return incomingBars;
+      }
+      const incomingLastTs = Number(incomingBars[incomingBars.length - 1]?.timestamp);
+      if (Number.isFinite(incomingLastTs) && incomingLastTs <= activeCutoff) {
+        return incomingBars;
+      }
+      const dfAny = datafeedRef.current as any;
+      const dfRaw = Array.isArray(dfAny?.lastRawData) ? dfAny.lastRawData : null;
+      const rawSource = dfRaw && dfRaw.length === incomingBars.length ? dfRaw : incomingBars;
+      return replayActionRef.current.onInitDataLoaded(rawSource, incomingBars);
+    };
+
+    applyReplayRawSliceToChart(sliced, targetRightDiff);
+
+    replayStatusRef.current = 'active';
+    setReplayHoverIndicator(null);
+    setReplayStatus('active');
+    setReplayProgress({ index: idx, total: allBars.length, cutoffTs });
+
+    if (isLadderChartType(chartTypeRef.current)) {
+      window.dispatchEvent(new CustomEvent('refresh-volume-footprint-data', { detail: { immediate: true } }));
+    }
+  };
+
+  const cancelReplaySelectingMode = () => {
+    const coreChart = getCoreChart() as any;
+    setReplayHoverIndicator(null);
+    if (coreChart) {
+      coreChart.__replay_selecting__ = false;
+    }
+
+    const prevCutoffTs = replayPrevCutRef.current;
+    const allBars = replayAllRawBarsRef.current;
+    replayPrevCutRef.current = null;
+
+    if (prevCutoffTs !== null && allBars.length > 0) {
+      const idx = findBarIndexAtOrBeforeTimestamp(allBars, prevCutoffTs);
+      commitReplayCutAtIndex(idx);
+      return;
+    }
+
+    if (coreChart) {
+      coreChart.__replay_mode__ = false;
+    }
+    replayAllRawBarsRef.current = [];
+    replayCurrentIndexRef.current = -1;
+    replayCutoffTsRef.current = null;
+    replayStatusRef.current = 'idle';
+    setReplayStatus('idle');
+    setReplayProgress({ index: 0, total: 0, cutoffTs: null });
+  };
+
+  const stepReplayForward = (): boolean => {
+    const coreChart = getCoreChart() as any;
+    const allBars = replayAllRawBarsRef.current;
+    const nextIdx = replayCurrentIndexRef.current + 1;
+    if (!coreChart || replayStatusRef.current !== 'active' || nextIdx >= allBars.length) {
+      setIsReplayPlaying(false);
+      return false;
+    }
+
+    const nextRawBar = allBars[nextIdx];
+    const nextRawSlice = allBars.slice(0, nextIdx + 1);
+    const chartStore = typeof coreChart.getChartStore === 'function' ? coreChart.getChartStore() : coreChart._chartStore;
+    const timeScaleStore = typeof chartStore?.getTimeScaleStore === 'function' ? chartStore.getTimeScaleStore() : chartStore?._timeScaleStore;
+    const prevCount = typeof coreChart.getDataList === 'function' ? coreChart.getDataList().length : 0;
+    const prevDiff = typeof timeScaleStore?.getLastBarRightSideDiffBarCount === 'function'
+      ? timeScaleStore.getLastBarRightSideDiffBarCount()
+      : undefined;
+    const visRange = typeof timeScaleStore?.getVisibleRange === 'function' ? timeScaleStore.getVisibleRange() : null;
+    const isWatchingFrontier = Boolean(visRange && prevCount > 0 && visRange.to >= prevCount - 2);
+
+    lastRawDataRef.current = nextRawSlice;
+    coreChart.__last_raw_data__ = nextRawSlice;
+    if (chartStore) {
+      chartStore.__latest_live_price__ = undefined;
+      chartStore.__latest_live_data__ = undefined;
+    }
+    coreChart.__latest_live_price__ = undefined;
+    coreChart.__latest_live_data__ = undefined;
+
+    const isHA = chartTypeRef.current === 'heikin_ashi';
+    const displayBar = isHA ? calculateHeikinAshiTick(nextRawBar, nextRawSlice) : nextRawBar;
+
+    if (typeof coreChart.updateData === 'function') {
+      coreChart.__replay_internal_update__ = true;
+      try {
+        coreChart.updateData(displayBar);
+      } finally {
+        coreChart.__replay_internal_update__ = false;
+      }
+    }
+
+    if (isWatchingFrontier && timeScaleStore && typeof prevDiff === 'number') {
+      const afterDiff = typeof timeScaleStore.getLastBarRightSideDiffBarCount === 'function'
+        ? timeScaleStore.getLastBarRightSideDiffBarCount()
+        : prevDiff - 1;
+      if (afterDiff < 6) {
+        timeScaleStore.setLastBarRightSideDiffBarCount?.(6);
+        coreChart.__user_panned_bar_count__ = 6;
+        timeScaleStore._adjustVisibleRange?.();
+      } else {
+        coreChart.__user_panned_bar_count__ = afterDiff;
+      }
+    }
+
+    const cutoffTs = Number(nextRawBar.timestamp);
+    replayCurrentIndexRef.current = nextIdx;
+    replayCutoffTsRef.current = cutoffTs;
+    setReplayProgress({ index: nextIdx, total: allBars.length, cutoffTs });
+    updateLiveMarketPrice(nextRawBar.close, { candle: nextRawBar, source: 'replay' });
+
+    if (!isHoveringRef.current) {
+      setActiveData(displayBar);
+    }
+    if (nextIdx >= allBars.length - 1) {
+      setIsReplayPlaying(false);
+    }
+    return true;
+  };
+
+  const stepReplayBackward = () => {
+    const coreChart = getCoreChart() as any;
+    const allBars = replayAllRawBarsRef.current;
+    const curIdx = replayCurrentIndexRef.current;
+    if (!coreChart || replayStatusRef.current !== 'active' || curIdx <= 0) return;
+
+    setIsReplayPlaying(false);
+    const nextIdx = curIdx - 1;
+    const nextRawSlice = allBars.slice(0, nextIdx + 1);
+    const cutoffTs = Number(nextRawSlice[nextRawSlice.length - 1].timestamp);
+
+    const chartStore = typeof coreChart.getChartStore === 'function' ? coreChart.getChartStore() : coreChart._chartStore;
+    const timeScaleStore = typeof chartStore?.getTimeScaleStore === 'function' ? chartStore.getTimeScaleStore() : chartStore?._timeScaleStore;
+    const prevDiff = typeof timeScaleStore?.getLastBarRightSideDiffBarCount === 'function'
+      ? timeScaleStore.getLastBarRightSideDiffBarCount()
+      : 10;
+
+    replayCurrentIndexRef.current = nextIdx;
+    replayCutoffTsRef.current = cutoffTs;
+    applyReplayRawSliceToChart(nextRawSlice, prevDiff + 1);
+    setReplayProgress({ index: nextIdx, total: allBars.length, cutoffTs });
+  };
+
+  const resetReplayFlagsOnly = () => {
+    const coreChart = getCoreChart() as any;
+    setIsReplayPlaying(false);
+    setReplayHoverIndicator(null);
+    replayPrevCutRef.current = null;
+    replayCutoffTsRef.current = null;
+    replayCurrentIndexRef.current = -1;
+    replayAllRawBarsRef.current = [];
+    replayStatusRef.current = 'idle';
+    setReplayStatus('idle');
+    setReplayProgress({ index: 0, total: 0, cutoffTs: null });
+    if (coreChart) {
+      coreChart.__replay_mode__ = false;
+      coreChart.__replay_selecting__ = false;
+      coreChart.__replay_internal_update__ = false;
+      coreChart.__replay_filter_apply_new_data__ = undefined;
+      coreChart.__user_panned_bar_count__ = undefined;
+      coreChart.__target_historical_timestamp__ = null;
+    }
+  };
+
+  const exitReplayMode = () => {
+    const coreChart = getCoreChart() as any;
+    const bufferedBars = replayAllRawBarsRef.current;
+    const df = datafeedRef.current as any;
+    const sym = chartInstanceRef.current?.getSymbol?.()?.ticker || symbol;
+    const pText = currentPeriodRef.current?.text || '';
+    const cachedBars = df?.historyCache?.get?.(`${sym}_${pText}`) || [];
+    const restoredRaw = mergeAndSortReplayBars<TickerPenData>([
+      bufferedBars,
+      df?.lastRawData,
+      cachedBars,
+    ]);
+
+    resetReplayFlagsOnly();
+
+    if (coreChart && restoredRaw.length > 0) {
+      applyReplayRawSliceToChart(restoredRaw);
+      if (isLadderChartType(chartTypeRef.current)) {
+        window.dispatchEvent(new CustomEvent('refresh-volume-footprint-data', { detail: { immediate: true } }));
+      }
+    }
+  };
+
+  const replayActionRef = useRef({
+    toggleFromToolbar: () => {},
+    cancelSelecting: () => {},
+    exitReplay: () => {},
+    exitReplaySilent: () => {},
+    stepForward: (): boolean => false,
+    onOlderHistoryLoaded: (olderRawBars: TickerPenData[]) => olderRawBars,
+    onInitDataLoaded: (rawBars: TickerPenData[], formattedBars: TickerPenData[]) => formattedBars,
+  });
+
+  replayActionRef.current = {
+    toggleFromToolbar: () => {
+      if (replayStatusRef.current === 'idle') {
+        enterReplaySelectingMode();
+      } else if (replayStatusRef.current === 'selecting') {
+        cancelReplaySelectingMode();
+      } else {
+        exitReplayMode();
+      }
+    },
+    cancelSelecting: cancelReplaySelectingMode,
+    exitReplay: exitReplayMode,
+    exitReplaySilent: resetReplayFlagsOnly,
+    stepForward: stepReplayForward,
+    onOlderHistoryLoaded: (olderRawBars: TickerPenData[]) => {
+      const merged = mergeAndSortReplayBars<TickerPenData>([
+        olderRawBars,
+        replayAllRawBarsRef.current,
+      ]);
+      const cutoffTs = replayCutoffTsRef.current;
+      replayAllRawBarsRef.current = merged;
+      if (cutoffTs !== null) {
+        const nextIdx = findBarIndexAtOrBeforeTimestamp(merged, cutoffTs);
+        replayCurrentIndexRef.current = nextIdx;
+        lastRawDataRef.current = merged.slice(0, nextIdx + 1);
+        const cc = getCoreChart() as any;
+        if (cc) cc.__last_raw_data__ = lastRawDataRef.current;
+        setReplayProgress({ index: nextIdx, total: merged.length, cutoffTs });
+      }
+      return chartTypeRef.current === 'heikin_ashi' ? transformToHeikinAshi(olderRawBars) : olderRawBars;
+    },
+    onInitDataLoaded: (rawBars: TickerPenData[], formattedBars: TickerPenData[]) => {
+      if (replayStatusRef.current !== 'active' || replayCutoffTsRef.current === null) {
+        return formattedBars;
+      }
+      const cutoffTs = replayCutoffTsRef.current;
+      const sortedRaw = mergeAndSortReplayBars<TickerPenData>([rawBars]);
+      if (sortedRaw.length === 0) return formattedBars;
+
+      const cutIdx = findBarIndexAtOrBeforeTimestamp(sortedRaw, cutoffTs);
+      const slicedRaw = sortedRaw.slice(0, cutIdx + 1);
+      const nextCutoffTs = Number(slicedRaw[slicedRaw.length - 1].timestamp);
+
+      replayAllRawBarsRef.current = sortedRaw;
+      replayCurrentIndexRef.current = cutIdx;
+      replayCutoffTsRef.current = nextCutoffTs;
+      lastRawDataRef.current = slicedRaw;
+      const cc = getCoreChart() as any;
+      if (cc) {
+        cc.__last_raw_data__ = slicedRaw;
+        cc.__user_panned_bar_count__ = 12;
+      }
+      setReplayProgress({ index: cutIdx, total: sortedRaw.length, cutoffTs: nextCutoffTs });
+
+      const displaySlice = chartTypeRef.current === 'heikin_ashi'
+        ? transformToHeikinAshi(slicedRaw)
+        : slicedRaw;
+      if (slicedRaw.length > 0) {
+        updateLiveMarketPrice(slicedRaw[slicedRaw.length - 1]?.close);
+      }
+      if (!isHoveringRef.current && displaySlice.length > 0) {
+        setActiveData(displaySlice[displaySlice.length - 1]);
+      }
+      return displaySlice;
+    },
+  };
+
+  // Auto-advance Replay interval
+  useEffect(() => {
+    if (replayStatus !== 'active' || !isReplayPlaying) return;
+    const ms = getReplayIntervalMs(replaySpeed);
+    const id = window.setInterval(() => {
+      replayActionRef.current.stepForward();
+    }, ms);
+    return () => window.clearInterval(id);
+  }, [replayStatus, isReplayPlaying, replaySpeed]);
+
+  // Replay keyboard shortcuts (Esc to cancel selection, Space to toggle Play/Pause)
+  useEffect(() => {
+    if (replayStatus === 'idle' || !isActive) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isShortcutRecording()) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+        return;
+      }
+      if (e.key === 'Escape' && replayStatusRef.current === 'selecting') {
+        e.preventDefault();
+        replayActionRef.current.cancelSelecting();
+      } else if (e.key === ' ' && replayStatusRef.current === 'active') {
+        e.preventDefault();
+        setIsReplayPlaying((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [replayStatus, isActive]);
+
+  // Interactive bar selector overlay hover + click tracking
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || replayStatus !== 'selecting') {
+      setReplayHoverIndicator(null);
+      return;
+    }
+
+    const resolveHoveredBar = (clientX: number, clientY: number) => {
+      const coreChart = getCoreChart() as any;
+      if (!coreChart) return null;
+      const metrics = getReplayPaneMetrics(container, coreChart);
+      if (!metrics) return null;
+
+      const cRect = container.getBoundingClientRect();
+      const relX = clientX - cRect.left;
+      const relY = clientY - cRect.top;
+
+      if (
+        relX < metrics.left ||
+        relX > metrics.left + metrics.width ||
+        relY < metrics.top ||
+        relY > metrics.top + metrics.height
+      ) {
+        return null;
+      }
+
+      const dataList = typeof coreChart.getDataList === 'function' ? coreChart.getDataList() : [];
+      if (!Array.isArray(dataList) || dataList.length === 0) return null;
+
+      const canvasLocalX = relX - metrics.left;
+      const canvasLocalY = relY - metrics.top;
+      const resolved = resolveReplayBarAtPixelX(coreChart, canvasLocalX, canvasLocalY, dataList.length);
+      if (!resolved) return null;
+
+      const barTs = Number(dataList[resolved.dataIndex]?.timestamp);
+      if (!Number.isFinite(barTs)) return null;
+
+      return {
+        lineX: Math.max(0, Math.min(metrics.width, resolved.snappedX)),
+        paneLeft: metrics.left,
+        paneTop: metrics.top,
+        paneWidth: metrics.width,
+        paneHeight: metrics.height,
+        timestamp: barTs,
+        dataIndex: resolved.dataIndex,
+      };
+    };
+
+    const isIgnoredTarget = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null;
+      if (!el) return false;
+      return Boolean(
+        el.closest('.ticker-pen-pro-period-bar, .custom-replay-selecting-banner, .custom-replay-controls-bar, button, [role="button"], input, select')
+      );
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      if (isIgnoredTarget(e.target)) {
+        setReplayHoverIndicator(null);
+        return;
+      }
+      setReplayHoverIndicator(resolveHoveredBar(e.clientX, e.clientY));
+    };
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (isIgnoredTarget(e.target)) {
+        replayDragStartRef.current = null;
+        return;
+      }
+      replayDragStartRef.current = { x: e.clientX, y: e.clientY };
+    };
+
+    const onClickCapture = (e: MouseEvent) => {
+      if (isIgnoredTarget(e.target)) return;
+      const down = replayDragStartRef.current;
+      replayDragStartRef.current = null;
+      if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) {
+        return;
+      }
+      const hovered = resolveHoveredBar(e.clientX, e.clientY);
+      if (!hovered) return;
+      e.preventDefault();
+      e.stopPropagation();
+      commitReplayCutAtIndex(hovered.dataIndex);
+    };
+
+    const onMouseLeave = () => {
+      setReplayHoverIndicator(null);
+    };
+
+    container.addEventListener('mousemove', onMouseMove);
+    container.addEventListener('mousedown', onMouseDown, true);
+    container.addEventListener('click', onClickCapture, true);
+    container.addEventListener('mouseleave', onMouseLeave);
+    return () => {
+      container.removeEventListener('mousemove', onMouseMove);
+      container.removeEventListener('mousedown', onMouseDown, true);
+      container.removeEventListener('click', onClickCapture, true);
+      container.removeEventListener('mouseleave', onMouseLeave);
+    };
+  }, [replayStatus]);
   const [indicatorsExpanded, setIndicatorsExpanded] = useState(true);
-  const [activeIndicators, setActiveIndicators] = useState<{ id?: string; name: string; visible: boolean; paneId: string }[]>([]);
-  const activeIndicatorsRef = useRef<{ id?: string; name: string; visible: boolean; paneId: string }[]>([]);
-  const hiddenIndicatorsRef = useRef<Set<string>>(new Set());
+  const [orderQuantity, setOrderQuantity] = useState<number>(1);
+  const handleQuickOrder = (side: 'buy' | 'sell', fallbackPrice: number) => {
+    const coreChart = getCoreChart();
+    const rawList = lastRawDataRef.current;
+    const rawClose = Array.isArray(rawList) && rawList.length > 0 ? Number(rawList[rawList.length - 1]?.close) : NaN;
+    const dataList = typeof coreChart?.getDataList === 'function' ? coreChart.getDataList() : [];
+    const latestClose = dataList.length > 0 ? Number(dataList[dataList.length - 1]?.close) : NaN;
+    const refPrice = liveMarketPriceRef.current;
+    const entryPrice = (refPrice !== null && Number.isFinite(refPrice))
+      ? refPrice
+      : Number.isFinite(rawClose)
+        ? rawClose
+        : Number.isFinite(latestClose)
+          ? latestClose
+          : fallbackPrice;
+    const amount = Number.isFinite(orderQuantity) && orderQuantity > 0 ? orderQuantity : 1;
+    const precision = coreChart?.getSymbol?.()?.pricePrecision ?? 2;
+
+    window.dispatchEvent(new CustomEvent('trading:open-position', {
+      detail: {
+        side: side === 'buy' ? 'long' : 'short',
+        amount,
+        entryPrice,
+        color: side === 'buy' ? '#089981' : '#f23645',
+      },
+    }));
+    showToast(`${side === 'buy' ? 'Buy' : 'Sell'} ${amount} ${symbol} @ ${entryPrice.toFixed(precision)}`, side);
+  };
+  const latestQuickOrderRef = useRef(handleQuickOrder);
+  latestQuickOrderRef.current = handleQuickOrder;
+  const [activeIndicators, setActiveIndicators] = useState<{ id?: string; name: string; visible: boolean; paneId: string; calcParams?: any[] }[]>([]);
+  const activeIndicatorsRef = useRef<{ id?: string; name: string; visible: boolean; paneId: string; calcParams?: any[] }[]>([]);
+  const hiddenIndicatorsRef = useRef<Map<string, { id: string; name: string; paneId: string; calcParams?: any[]; styles?: any; figures?: any[]; height?: number }>>(new Map());
   const paneHeightsRef = useRef<Record<string, number>>({});
   const [editingIndicator, setEditingIndicator] = useState<{
     id?: string;
@@ -4728,8 +5959,18 @@ export default function TickerPenProWidget({
     colors: string[];
     figures: any[];
     lineStyleObjects: any[];
+    pivot?: PivotPointsSettings;
+    fib?: AutoFibSettings;
+    sr?: SupportResistanceSettings;
   } | null>(null);
   const [settingsTab, setSettingsTab] = useState<'inputs' | 'style'>('inputs');
+  const isEditingIndicatorOpen = editingIndicator !== null;
+
+  useEffect(() => {
+    if (isEditingIndicatorOpen) {
+      announcePanelOpen('indicator-settings', 'modal');
+    }
+  }, [isEditingIndicatorOpen]);
 
   const [editingTextOverlay, setEditingTextOverlay] = useState<any | null>(null);
   const [isSizeDropdownOpen, setIsSizeDropdownOpen] = useState(false);
@@ -5183,6 +6424,494 @@ export default function TickerPenProWidget({
     return chartObj;
   };
 
+  const emitIndicatorSync = (detail: Omit<LayoutSyncIndicatorDetail, 'sourceIdx'>) => {
+    if (isSyncingIndicatorRef.current || layoutRef.current === '1' || !getLayoutSyncState().indicators) {
+      return;
+    }
+    window.dispatchEvent(new CustomEvent('layout-sync-indicators', {
+      detail: { ...detail, sourceIdx: paneIdx },
+    }));
+  };
+
+  const getStudyOccurrence = (coreChart: any, name: string, paneId: string, id?: string): number => {
+    const wantCandle = paneId === 'candle_pane';
+    const seen = new Set<string>();
+    const combined: Array<{ id?: string; name: string; paneId: string }> = [];
+    try {
+      const live = coreChart?.getIndicators?.() || [];
+      if (Array.isArray(live)) {
+        live.forEach((ind: any) => {
+          const k = ind.id || `${ind.paneId}::${ind.name}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            combined.push({ id: ind.id, name: ind.name, paneId: ind.paneId });
+          }
+        });
+      }
+    } catch { }
+    hiddenIndicatorsRef.current.forEach((snap, k) => {
+      if (!seen.has(snap.id || k)) {
+        seen.add(snap.id || k);
+        combined.push({ id: snap.id, name: snap.name, paneId: snap.paneId });
+      }
+    });
+    const matches = combined.filter(
+      item => item.name === name && (item.paneId === 'candle_pane') === wantCandle,
+    );
+    const found = matches.findIndex(item => (id ? item.id === id : item.paneId === paneId));
+    return Math.max(0, found);
+  };
+
+  const createSyncedStudyOnCore = (
+    coreChart: any,
+    entry: { name: string; paneId?: string; isMain?: boolean; calcParams?: any[]; styles?: any; visible?: boolean },
+  ) => {
+    if (!coreChart) return;
+    const isMain = entry.paneId ? entry.paneId === 'candle_pane' : !!entry.isMain;
+    const extra: Record<string, any> = {};
+    if (Array.isArray(entry.calcParams)) extra.calcParams = JSON.parse(JSON.stringify(entry.calcParams));
+    if (entry.styles && typeof entry.styles === 'object') extra.styles = JSON.parse(JSON.stringify(entry.styles));
+
+    if (isMain) {
+      coreChart.createIndicator(
+        {
+          name: entry.name,
+          paneId: 'candle_pane',
+          ...extra,
+          ...(entry.visible === false ? { visible: false } : {}),
+        },
+        true,
+      );
+      return;
+    }
+
+    const createdId = coreChart.createIndicator(
+      Object.keys(extra).length > 0 ? { name: entry.name, ...extra } : entry.name,
+      false,
+    );
+    if (!createdId) return;
+    try {
+      const createdInd = typeof coreChart.getIndicators === 'function'
+        ? coreChart.getIndicators({ id: createdId })?.[0]
+        : null;
+      const actualPaneId = createdInd?.paneId
+        || (typeof createdId === 'string' && createdId.startsWith('indicator_pane_') ? createdId : '');
+      if (actualPaneId) {
+        paneHeightsRef.current[actualPaneId] = 160;
+        coreChart.setPaneOptions({ id: actualPaneId, height: 160, dragEnabled: true });
+        if (typeof coreChart.overrideYAxis === 'function') {
+          coreChart.overrideYAxis({
+            paneId: actualPaneId,
+            position: stylesRef.current?.scalesPlacement === 'left' ? 'left' : 'right',
+          });
+        }
+        if (entry.visible === false) {
+          const snapKey = createdInd?.id || createdId || `${actualPaneId}::${entry.name}`;
+          hiddenIndicatorsRef.current.set(snapKey, {
+            id: createdInd?.id || createdId,
+            name: entry.name,
+            paneId: actualPaneId,
+            calcParams: extra.calcParams,
+            styles: extra.styles,
+            figures: Array.isArray(createdInd?.figures) ? [...createdInd.figures] : undefined,
+            height: 160,
+          });
+          coreChart.removeIndicator(createdInd?.id ? { id: createdInd.id, paneId: actualPaneId } : { paneId: actualPaneId, name: entry.name });
+        }
+      }
+    } catch { }
+  };
+
+  const buildSyncedStudySnapshots = (coreChart: any): IndicatorSnapshotEntry[] => {
+    const entries: IndicatorSnapshotEntry[] = [];
+    const counters = new Map<string, number>();
+    const nextOcc = (name: string, paneKind: string) => {
+      const k = `${paneKind}::${name}`;
+      const occ = counters.get(k) || 0;
+      counters.set(k, occ + 1);
+      return occ;
+    };
+    const seenIds = new Set<string>();
+    try {
+      const live = coreChart?.getIndicators?.() || [];
+      if (Array.isArray(live)) {
+        live.forEach((ind: any) => {
+          if (!ind || NON_SYNCED_INDICATOR_NAMES.has(ind.name)) return;
+          const paneKind = ind.paneId === 'candle_pane' ? 'candle_pane' : 'sub';
+          const k = ind.id || `${ind.paneId}::${ind.name}`;
+          seenIds.add(k);
+          entries.push({
+            name: ind.name,
+            paneId: paneKind,
+            visible: ind.visible !== false,
+            calcParams: Array.isArray(ind.calcParams) ? JSON.parse(JSON.stringify(ind.calcParams)) : undefined,
+            styles: ind.styles ? JSON.parse(JSON.stringify(ind.styles)) : undefined,
+            occurrence: nextOcc(ind.name, paneKind),
+          });
+        });
+      }
+    } catch { }
+    hiddenIndicatorsRef.current.forEach((snap, k) => {
+      if (NON_SYNCED_INDICATOR_NAMES.has(snap.name) || seenIds.has(snap.id || k)) return;
+      const paneKind = snap.paneId === 'candle_pane' ? 'candle_pane' : 'sub';
+      entries.push({
+        name: snap.name,
+        paneId: paneKind,
+        visible: false,
+        calcParams: Array.isArray(snap.calcParams) ? JSON.parse(JSON.stringify(snap.calcParams)) : undefined,
+        styles: snap.styles ? JSON.parse(JSON.stringify(snap.styles)) : undefined,
+        occurrence: nextOcc(snap.name, paneKind),
+      });
+    });
+    return entries;
+  };
+
+  const refreshActiveIndicatorsFromCore = (coreChart: any) => {
+    if (!coreChart) return;
+    const list: any[] = [];
+    try {
+      const indicators = coreChart.getIndicators?.() || [];
+      if (Array.isArray(indicators)) {
+        indicators.forEach((ind: any) => {
+          if (ind.name === 'FOOTPRINT_OVERLAY' || ind.name === 'ORDERFLOW_OVERLAY') return;
+          list.push({
+            id: ind.id,
+            name: ind.name,
+            visible: ind.visible !== false,
+            paneId: ind.paneId,
+            calcParams: Array.isArray(ind.calcParams) ? [...ind.calcParams] : undefined,
+          });
+        });
+      }
+    } catch { }
+    hiddenIndicatorsRef.current.forEach((snap) => {
+      list.push({
+        id: snap.id,
+        name: snap.name,
+        visible: false,
+        paneId: snap.paneId,
+        calcParams: snap.calcParams ? [...snap.calcParams] : undefined,
+      });
+    });
+    setActiveIndicators(list);
+  };
+
+  useEffect(() => {
+    const findStudyTarget = (coreChart: any, name: string, paneKind?: string, occ = 0) => {
+      const wantCandle = paneKind === 'candle_pane';
+      const matches: Array<{ snapKey: string; live: any | null; hidden: any | null; name: string; paneId: string; id?: string }> = [];
+      const seen = new Set<string>();
+      try {
+        const liveList = coreChart?.getIndicators?.() || [];
+        if (Array.isArray(liveList)) {
+          liveList.forEach((ind: any) => {
+            if (!ind || ind.name !== name) return;
+            if (paneKind && (ind.paneId === 'candle_pane') !== wantCandle) return;
+            const snapKey = ind.id || `${ind.paneId}::${ind.name}`;
+            seen.add(snapKey);
+            matches.push({ snapKey, live: ind, hidden: null, name: ind.name, paneId: ind.paneId, id: ind.id });
+          });
+        }
+      } catch { }
+      hiddenIndicatorsRef.current.forEach((snap, k) => {
+        if (snap.name !== name) return;
+        if (paneKind && (snap.paneId === 'candle_pane') !== wantCandle) return;
+        const snapKey = snap.id || k;
+        if (seen.has(snapKey)) return;
+        matches.push({ snapKey, live: null, hidden: snap, name: snap.name, paneId: snap.paneId, id: snap.id });
+      });
+      return matches[occ] || matches[0] || null;
+    };
+
+    const onSyncPeriod = (ev: Event) => {
+      const detail = (ev as CustomEvent<LayoutSyncPeriodDetail>).detail;
+      if (!detail || detail.sourceIdx === paneIdx) return;
+      if (detail.targetIdx !== undefined && detail.targetIdx !== paneIdx) return;
+      if (!getLayoutSyncState().timeInterval) return;
+      if (currentPeriodRef.current?.text === detail.period?.text) return;
+
+      isSyncingPeriodRef.current = true;
+      try {
+        changePeriodFnRef.current?.(detail.period);
+        if (currentPeriodBtnRef.current) currentPeriodBtnRef.current.textContent = detail.period.text;
+        syncStarredBtnsFnRef.current?.();
+        try {
+          localStorage.setItem(storageKey, JSON.stringify(detail.period));
+        } catch { }
+      } finally {
+        isSyncingPeriodRef.current = false;
+      }
+    };
+
+    const onSyncIndicators = (ev: Event) => {
+      const detail = (ev as CustomEvent<LayoutSyncIndicatorDetail>).detail;
+      if (!detail || detail.sourceIdx === paneIdx) return;
+      if (detail.targetIdx !== undefined && detail.targetIdx !== paneIdx) return;
+      if (!getLayoutSyncState().indicators) return;
+
+      const cc = getCoreChart();
+      if (!cc) return;
+
+      isSyncingIndicatorRef.current = true;
+      try {
+        if (detail.kind === 'add' && detail.name) {
+          createSyncedStudyOnCore(cc, {
+            name: detail.name,
+            paneId: detail.paneId,
+            isMain: detail.isMain,
+            calcParams: detail.calcParams,
+            styles: detail.styles,
+          });
+          refreshActiveIndicatorsFromCore(cc);
+          return;
+        }
+
+        if (detail.kind === 'snapshot' && Array.isArray(detail.snapshot)) {
+          try {
+            const existing = cc.getIndicators?.() || [];
+            if (Array.isArray(existing)) {
+              existing.forEach((ind: any) => {
+                if (ind && !NON_SYNCED_INDICATOR_NAMES.has(ind.name)) {
+                  try {
+                    cc.removeIndicator(ind.id ? { id: ind.id, paneId: ind.paneId } : { paneId: ind.paneId, name: ind.name });
+                  } catch { }
+                }
+              });
+            }
+          } catch { }
+          hiddenIndicatorsRef.current.forEach((snap, k) => {
+            if (!NON_SYNCED_INDICATOR_NAMES.has(snap.name)) {
+              hiddenIndicatorsRef.current.delete(k);
+            }
+          });
+          detail.snapshot.forEach(entry => {
+            createSyncedStudyOnCore(cc, entry);
+          });
+          refreshActiveIndicatorsFromCore(cc);
+          return;
+        }
+
+        if (!detail.name) return;
+        const target = findStudyTarget(cc, detail.name, detail.paneId, detail.occurrence ?? 0);
+        if (!target) return;
+
+        if (detail.kind === 'remove') {
+          hiddenIndicatorsRef.current.delete(target.snapKey);
+          cc.removeIndicator(target.id ? { id: target.id, paneId: target.paneId } : { paneId: target.paneId, name: target.name });
+          refreshActiveIndicatorsFromCore(cc);
+          return;
+        }
+
+        if (detail.kind === 'visibility' && detail.visible !== undefined) {
+          const newVis = detail.visible;
+          if (target.paneId === 'candle_pane') {
+            cc.overrideIndicator({ id: target.id, name: target.name, paneId: 'candle_pane', visible: newVis });
+          } else if (!newVis && target.live) {
+            const paneObj = (cc as any)._drawPanes?.find?.((p: any) => p.getId?.() === target.paneId);
+            const paneHeight = paneObj?.getBounding?.()?.height || paneHeightsRef.current[target.paneId] || 160;
+            hiddenIndicatorsRef.current.set(target.snapKey, {
+              id: target.id || target.snapKey,
+              name: target.name,
+              paneId: target.paneId,
+              calcParams: Array.isArray(target.live.calcParams) ? JSON.parse(JSON.stringify(target.live.calcParams)) : undefined,
+              styles: target.live.styles ? JSON.parse(JSON.stringify(target.live.styles)) : undefined,
+              figures: Array.isArray(target.live.figures) ? [...target.live.figures] : undefined,
+              height: paneHeight,
+            });
+            cc.removeIndicator(target.id ? { id: target.id, paneId: target.paneId } : { paneId: target.paneId, name: target.name });
+          } else if (newVis && target.hidden) {
+            const snap = target.hidden;
+            hiddenIndicatorsRef.current.delete(target.snapKey);
+            cc.createIndicator({
+              name: snap.name,
+              id: snap.id,
+              paneId: snap.paneId,
+              ...(snap.calcParams ? { calcParams: snap.calcParams } : {}),
+              ...(snap.styles ? { styles: snap.styles } : {}),
+            }, true);
+            const restoreHeight = snap.height || paneHeightsRef.current[snap.paneId] || 160;
+            if (typeof cc.setPaneOptions === 'function') {
+              paneHeightsRef.current[snap.paneId] = restoreHeight;
+              cc.setPaneOptions({ id: snap.paneId, height: restoreHeight, dragEnabled: true });
+            }
+          }
+          refreshActiveIndicatorsFromCore(cc);
+          return;
+        }
+
+        if (detail.kind === 'override') {
+          if (target.hidden) {
+            if (detail.calcParams !== undefined) target.hidden.calcParams = JSON.parse(JSON.stringify(detail.calcParams));
+            if (detail.styles !== undefined) target.hidden.styles = { ...(target.hidden.styles || {}), ...detail.styles };
+            hiddenIndicatorsRef.current.set(target.snapKey, target.hidden);
+          } else {
+            cc.overrideIndicator({
+              id: target.id,
+              name: target.name,
+              paneId: target.paneId,
+              ...(detail.calcParams !== undefined ? { calcParams: JSON.parse(JSON.stringify(detail.calcParams)) } : {}),
+              ...(detail.styles !== undefined ? { styles: JSON.parse(JSON.stringify(detail.styles)) } : {}),
+            });
+            (cc as any)?.layout?.({ measureWidth: true, update: true, buildYAxisTick: true, forceBuildYAxisTick: true });
+          }
+          refreshActiveIndicatorsFromCore(cc);
+        }
+      } finally {
+        isSyncingIndicatorRef.current = false;
+      }
+    };
+
+    const onSyncCrosshair = (ev: Event) => {
+      const detail = (ev as CustomEvent<LayoutSyncCrosshairDetail>).detail;
+      if (!detail || detail.sourceIdx === paneIdx || layoutRef.current === '1') return;
+      if (!getLayoutSyncState().crosshair) return;
+
+      const cc = getCoreChart();
+      const chartStore = cc?._chartStore || cc?.chartStore;
+      if (!cc || !chartStore || typeof chartStore.setCrosshair !== 'function') return;
+
+      isSyncingCrosshairRef.current = true;
+      try {
+        const dataList = (typeof cc.getDataList === 'function' ? cc.getDataList() : chartStore?._dataList) || [];
+        if (detail.hidden || detail.timestamp === null || !Number.isFinite(detail.timestamp)) {
+          chartStore.setCrosshair(undefined, { notExecuteAction: true, forceInvalidate: true });
+          isHoveringRef.current = false;
+          if (Array.isArray(dataList) && dataList.length > 0) {
+            const lastIdx = dataList.length - 1;
+            lastHoveredIndexRef.current = lastIdx;
+            (cc as any).__last_hovered_data_index__ = lastIdx;
+            updateActiveDataFnRef.current?.(dataList[lastIdx]);
+          }
+          return;
+        }
+        if (!Array.isArray(dataList) || dataList.length === 0) return;
+
+        const barIdx = findBarIndexAtOrBeforeTimestamp(dataList, detail.timestamp);
+        const point: { dataIndex: number; value?: number } = { dataIndex: barIdx };
+        if (typeof detail.value === 'number' && Number.isFinite(detail.value)) {
+          point.value = detail.value;
+        }
+        const converted = cc.convertToPixel?.([point], { paneId: 'candle_pane' });
+        const coord = Array.isArray(converted) ? converted[0] : converted;
+        if (!coord || typeof coord.x !== 'number' || !Number.isFinite(coord.x)) return;
+
+        let validY: number | undefined;
+        if (typeof coord.y === 'number' && Number.isFinite(coord.y)) {
+          const paneSize = cc.getSize?.('candle_pane', 'main');
+          if (!paneSize || (coord.y >= 0 && coord.y <= paneSize.height)) {
+            validY = coord.y;
+          }
+        }
+
+        isHoveringRef.current = true;
+        lastHoveredIndexRef.current = barIdx;
+        (cc as any).__last_hovered_data_index__ = barIdx;
+        chartStore.setCrosshair(
+          { x: coord.x, ...(validY !== undefined ? { y: validY } : {}), paneId: 'candle_pane' },
+          { notExecuteAction: true, forceInvalidate: true },
+        );
+        if (dataList[barIdx]) {
+          updateActiveDataFnRef.current?.(dataList[barIdx]);
+        }
+      } finally {
+        isSyncingCrosshairRef.current = false;
+      }
+    };
+
+    const onSyncViewport = (ev: Event) => {
+      const detail = (ev as CustomEvent<LayoutSyncViewportDetail>).detail;
+      if (!detail || detail.sourceIdx === paneIdx || layoutRef.current === '1') return;
+      if (detail.targetIdx !== undefined && detail.targetIdx !== paneIdx) return;
+
+      const sync = getLayoutSyncState();
+      if (!sync.scrollTime && !sync.dateRange) return;
+
+      const cc = getCoreChart();
+      if (!cc) return;
+
+      isSyncingViewportRef.current = true;
+      try {
+        applyViewportTimestampBounds(cc, currentPeriodRef.current, detail, sync.dateRange || detail.mode === 'dateRange');
+      } finally {
+        isSyncingViewportRef.current = false;
+      }
+    };
+
+    const onRequestInitial = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ key?: string; sourceIdx?: number; targetIdx?: number }>).detail;
+      if (!detail || detail.sourceIdx !== paneIdx) return;
+
+      const cc = getCoreChart();
+      const key = detail.key;
+      const sync = getLayoutSyncState();
+      const targetIdx = detail.targetIdx;
+
+      if ((key === 'timeInterval' || (key === 'all' && sync.timeInterval)) && sync.timeInterval) {
+        window.dispatchEvent(new CustomEvent('layout-sync-period', {
+          detail: { sourceIdx: paneIdx, targetIdx, period: { ...currentPeriodRef.current } } as LayoutSyncPeriodDetail,
+        }));
+      }
+
+      if ((key === 'indicators' || (key === 'all' && sync.indicators)) && sync.indicators && cc) {
+        const snapshot = buildSyncedStudySnapshots(cc);
+        window.dispatchEvent(new CustomEvent('layout-sync-indicators', {
+          detail: { sourceIdx: paneIdx, targetIdx, kind: 'snapshot', snapshot } as LayoutSyncIndicatorDetail,
+        }));
+      }
+
+      if ((key === 'scrollTime' || key === 'dateRange' || (key === 'all' && (sync.scrollTime || sync.dateRange))) && cc) {
+        const bounds = readViewportTimestampBounds(cc, currentPeriodRef.current);
+        if (bounds) {
+          window.dispatchEvent(new CustomEvent('layout-sync-viewport', {
+            detail: {
+              sourceIdx: paneIdx,
+              targetIdx,
+              ...bounds,
+              mode: sync.dateRange ? 'dateRange' : 'scrollTime',
+            } as LayoutSyncViewportDetail,
+          }));
+        }
+      }
+    };
+
+    window.addEventListener('layout-sync-period', onSyncPeriod);
+    window.addEventListener('layout-sync-indicators', onSyncIndicators);
+    window.addEventListener('layout-sync-crosshair', onSyncCrosshair);
+    window.addEventListener('layout-sync-viewport', onSyncViewport);
+    window.addEventListener('layout-sync-request-initial', onRequestInitial);
+
+    let pullTimer: number | null = null;
+    if (paneIdx > 0 && layoutRef.current !== '1') {
+      let attempts = 0;
+      const pollReady = () => {
+        attempts += 1;
+        const cc = getCoreChart();
+        const dataLen = cc?.getDataList?.()?.length || 0;
+        if (cc && dataLen > 0) {
+          window.dispatchEvent(new CustomEvent('layout-sync-request-initial', {
+            detail: { key: 'all', sourceIdx: 0, targetIdx: paneIdx },
+          }));
+          return;
+        }
+        if (attempts < 25) {
+          pullTimer = window.setTimeout(pollReady, 120);
+        }
+      };
+      pullTimer = window.setTimeout(pollReady, 120);
+    }
+
+    return () => {
+      if (pullTimer !== null) {
+        clearTimeout(pullTimer);
+      }
+      window.removeEventListener('layout-sync-period', onSyncPeriod);
+      window.removeEventListener('layout-sync-indicators', onSyncIndicators);
+      window.removeEventListener('layout-sync-crosshair', onSyncCrosshair);
+      window.removeEventListener('layout-sync-viewport', onSyncViewport);
+      window.removeEventListener('layout-sync-request-initial', onRequestInitial);
+    };
+  }, [paneIdx, storageKey]);
+
   const adjustPaneHeights = (coreChart: any) => {
     if (!coreChart) return;
     try {
@@ -5265,7 +6994,7 @@ export default function TickerPenProWidget({
           coreChart.adjustPaneViewport(false, true, true, true);
         }
         if (typeof coreChart.layout === 'function') {
-          coreChart.layout({ update: true });
+          coreChart.layout({ measureWidth: true, update: true, buildYAxisTick: true, forceBuildYAxisTick: true });
         }
       }
     } finally {
@@ -5277,6 +7006,9 @@ export default function TickerPenProWidget({
     setIsRefreshing(true);
 
     try {
+      if (replayStatusRef.current !== 'idle') {
+        replayActionRef.current.exitReplaySilent();
+      }
       const coreChart = getCoreChart();
       const currentSym = chartInstanceRef.current?.getSymbol() || mapSymbolInfo(symbol);
       const currentPeriod = chartInstanceRef.current?.getPeriod() || getActivePeriodFallback();
@@ -5297,6 +7029,7 @@ export default function TickerPenProWidget({
 
         if (coreChart && Array.isArray(freshData) && freshData.length > 0) {
           lastRawDataRef.current = freshData;
+          updateLiveMarketPrice(freshData[freshData.length - 1]?.close);
           const chartStore = (coreChart as any)._chartStore;
           const timeScaleStore = typeof chartStore?.getTimeScaleStore === 'function'
             ? chartStore.getTimeScaleStore()
@@ -5313,9 +7046,11 @@ export default function TickerPenProWidget({
         // Re-subscribe live streaming data feed
         datafeedRef.current.subscribe(currentSym, currentPeriod, (tick) => {
           if (coreChart && typeof coreChart.updateData === 'function') {
+            if ((coreChart as any).__replay_mode__ || (coreChart as any).__replay_selecting__) return;
             const isHA = chartTypeRef.current === 'heikin_ashi';
             const procTick = isHA ? calculateHeikinAshiTick(tick, lastRawDataRef.current) : tick;
             coreChart.updateData(procTick);
+            updateLiveMarketPrice(tick?.close, { candle: tick, source: 'live' });
           }
         });
       }
@@ -5350,14 +7085,19 @@ export default function TickerPenProWidget({
   const starredPeriodsRef = useRef(starredPeriods);
   useEffect(() => { starredPeriodsRef.current = starredPeriods; }, [starredPeriods]);
 
-  // Chart type state persisted to localStorage
-  const [chartType, setChartType] = useState<string>(() => {
-    const saved = localStorage.getItem('chart_type');
-    const validNative = ['candle_solid', 'candle_stroke', 'candle_up_stroke', 'candle_down_stroke', 'heikin_ashi', 'ohlc', 'line', 'area'];
-    return (saved && validNative.includes(saved)) ? saved : 'candle_solid';
-  });
+  // Chart type state persisted independently per layout pane
+  const [chartType, setChartType] = useState<string>(() =>
+    getSavedChartType(idx, initialChartType || 'candle_solid'),
+  );
   const chartTypeRef = useRef(chartType);
+  const previousFootprintBarSpaceRef = useRef<number | null>(null);
+  const previousFootprintRightOffsetPxRef = useRef<number | null>(null);
+  const footprintAutoZoomAppliedRef = useRef<boolean>(false);
   useEffect(() => { chartTypeRef.current = chartType; }, [chartType]);
+
+  const layoutRef = useRef(layout);
+  useEffect(() => { layoutRef.current = layout; }, [layout]);
+  const closeChartTypeMenuRef = useRef<(() => void) | null>(null);
 
   const isActiveRef = useRef(isActive);
   useEffect(() => {
@@ -5376,6 +7116,10 @@ export default function TickerPenProWidget({
   });
   const currentPeriodRef = useRef(currentPeriod);
   useEffect(() => { currentPeriodRef.current = currentPeriod; }, [currentPeriod]);
+  useEffect(() => {
+    const periodLabel = periodBarRef.current?.querySelector('.custom-timeframe-current-btn');
+    if (periodLabel) periodLabel.textContent = currentPeriod.text;
+  }, [currentPeriod]);
 
   // Sync selected timeframe to index-keyed localStorage
   useEffect(() => {
@@ -5410,6 +7154,8 @@ export default function TickerPenProWidget({
       },
       getCoreChart,
       (tick) => {
+        if (replayStatusRef.current !== 'idle') return;
+        updateLiveMarketPrice(tick?.close, { candle: tick, source: 'live' });
         if (!isHoveringRef.current) {
           setActiveData(tick);
         }
@@ -5492,7 +7238,7 @@ export default function TickerPenProWidget({
       watermark: '',
       mainIndicators: [],
       subIndicators: [],
-      drawingBarVisible: drawingBarVisible, // Ensures the drawing bar sidebar on the left is active
+      drawingBarVisible: customBarsEnabled ? false : drawingBarVisible, // Use the app toolbar when requested.
       styles: {
         indicator: {
           lastValueMark: {
@@ -5529,12 +7275,12 @@ export default function TickerPenProWidget({
         candle: {
           type: ((chartType === 'line' || chartType === 'area') ? 'area' : (['candle_solid', 'candle_stroke', 'candle_up_stroke', 'candle_down_stroke', 'ohlc'].includes(chartType) ? chartType : 'candle_solid')) as any,
           bar: {
-            upColor: styles?.candleUpColor ?? '#26a69a',
-            downColor: styles?.candleDownColor ?? '#ef5350',
-            upBorderColor: styles?.candleUpBorderColor ?? styles?.candleUpColor ?? '#26a69a',
-            downBorderColor: styles?.candleDownBorderColor ?? styles?.candleDownColor ?? '#ef5350',
-            upWickColor: styles?.candleUpWickColor ?? styles?.candleUpColor ?? '#26a69a',
-            downWickColor: styles?.candleDownWickColor ?? styles?.candleDownColor ?? '#ef5350',
+            upColor: isLadderChartType(chartType) ? 'rgba(0,0,0,0)' : (styles?.candleUpColor ?? '#26a69a'),
+            downColor: isLadderChartType(chartType) ? 'rgba(0,0,0,0)' : (styles?.candleDownColor ?? '#ef5350'),
+            upBorderColor: isLadderChartType(chartType) ? 'rgba(0,0,0,0)' : (styles?.candleUpBorderColor ?? styles?.candleUpColor ?? '#26a69a'),
+            downBorderColor: isLadderChartType(chartType) ? 'rgba(0,0,0,0)' : (styles?.candleDownBorderColor ?? styles?.candleDownColor ?? '#ef5350'),
+            upWickColor: isLadderChartType(chartType) ? 'rgba(0,0,0,0)' : (styles?.candleUpWickColor ?? styles?.candleUpColor ?? '#26a69a'),
+            downWickColor: isLadderChartType(chartType) ? 'rgba(0,0,0,0)' : (styles?.candleDownWickColor ?? styles?.candleDownColor ?? '#ef5350'),
           },
           priceMark: {
             high: {
@@ -5723,51 +7469,33 @@ export default function TickerPenProWidget({
         }
       }
 
-      // Set the initial right bars margin from settings
+      const { barSpace: initBarSpace, rightOffsetBars: initRightBars } = getChartTypeViewportDefaults(
+        chartTypeRef.current,
+        styles?.marginRight,
+      );
+      (core as any).__active_chart_type__ = chartTypeRef.current;
+
+      // Set the initial right bars margin from settings according to chart type
       if (core._chartStore) {
         const timeScaleStore = core._chartStore.getTimeScaleStore();
         if (timeScaleStore && typeof timeScaleStore.setLastBarRightSideDiffBarCount === 'function') {
-          const rightBars = styles?.marginRight !== undefined ? styles.marginRight : 10;
-          timeScaleStore.setLastBarRightSideDiffBarCount(rightBars);
+          timeScaleStore.setLastBarRightSideDiffBarCount(initRightBars);
           if (typeof timeScaleStore._adjustVisibleRange === 'function') {
             timeScaleStore._adjustVisibleRange();
           }
         }
       }
 
-      // 1. Set the initial barSpace zoom to 6 (matching TradingView default)
+      // 1. Set the initial barSpace zoom according to active chart type
       if (typeof core.setBarSpace === 'function') {
         try {
-          core.setBarSpace(6);
+          core.setBarSpace(initBarSpace);
         } catch (e) {
           console.warn('Failed to set initial bar space:', e);
         }
       }
 
-      // 2. Hijack getBarSpace on the TimeScaleStore prototype to enforce the 68% candle width and 32% gap spacing ratio
-      if (core._chartStore) {
-        const timeScaleStore = core._chartStore.getTimeScaleStore();
-        if (timeScaleStore) {
-          const TimeScaleStoreProto = Object.getPrototypeOf(timeScaleStore);
-          if (TimeScaleStoreProto && !TimeScaleStoreProto.__is_hijacked__) {
-            TimeScaleStoreProto.__is_hijacked__ = true;
-            const originalGetBarSpace = TimeScaleStoreProto.getBarSpace;
-            TimeScaleStoreProto.getBarSpace = function () {
-              const bs = originalGetBarSpace.call(this);
-              // Dynamic TV spacing rule: body width is 68% of barSpace, remaining 32% is the spacing gap
-              const newGapBar = Math.max(1, Math.round(bs.bar * 0.68));
-              return {
-                bar: bs.bar,
-                halfBar: bs.bar / 2,
-                gapBar: newGapBar,
-                halfGapBar: newGapBar / 2
-              };
-            };
-          }
-        }
-      }
-
-      // 3. Manually add the custom VOL OVERLAY indicator to the main price pane
+      // 2. Manually add the custom VOL OVERLAY indicator to the main price pane
       if (typeof core.createIndicator === 'function') {
         try {
           core.createIndicator({ name: 'VOL OVERLAY', paneId: 'candle_pane' }, true);
@@ -5786,60 +7514,62 @@ export default function TickerPenProWidget({
     if (parentLayout) {
       periodBar = container.querySelector('.ticker-pen-pro-period-bar') as HTMLElement;
       if (periodBar) {
+        if (customBarsEnabled) periodBar.classList.add('custom-native-bars-replaced');
         periodBarRef.current = periodBar;
         periodBar.style.setProperty('display', isActive ? 'flex' : 'none', 'important');
         if (periodBar.parentNode !== parentLayout) {
           parentLayout.appendChild(periodBar);
         }
 
-        // Inject vertical divider line between search and timeframe buttons
-        const symbolBtn = periodBar.querySelector('.symbol') as HTMLElement;
-        if (symbolBtn && !periodBar.querySelector('.custom-topbar-divider')) {
-          const divider = document.createElement('div');
-          divider.className = 'custom-topbar-divider';
-          divider.style.width = '1px';
-          divider.style.height = '18px';
-          divider.style.backgroundColor = 'rgba(255, 255, 255, 0.08)';
-          divider.style.margin = '0 6px';
-          divider.style.flexShrink = '0';
-          symbolBtn.parentNode?.insertBefore(divider, symbolBtn.nextSibling);
+        // Hide the library's original symbol/timeframe/tool controls. The
+        // replacement controls below keep using its supported chart APIs.
+        const nativeSymbolButton = periodBar.querySelector('.symbol') as HTMLElement | null;
+        if (customBarsEnabled) {
+          periodBar.querySelectorAll<HTMLElement>('.symbol, .period, .tools').forEach((nativeControl) => {
+            nativeControl.style.setProperty('display', 'none', 'important');
+          });
+        }
+
+        if (customBarsEnabled && !periodBar.querySelector('.custom-symbol-selector')) {
+          const symbolSelector = document.createElement('button');
+          symbolSelector.type = 'button';
+          symbolSelector.className = 'custom-symbol-selector';
+          symbolSelector.title = 'Search symbols';
+          Object.assign(symbolSelector.style, {
+            display: 'inline-flex', alignItems: 'center', gap: '7px', height: '32px', padding: '0 10px',
+            marginRight: '6px',
+            border: isLightChrome() ? '1px solid #d1d4dc' : '1px solid rgba(255,255,255,0.08)',
+            borderRadius: '6px',
+            background: 'transparent',
+            color: isLightChrome() ? '#131722' : '#d1d4dc',
+            font: '500 13px Rubik, sans-serif',
+            cursor: 'pointer'
+          });
+          const symbolLogo = document.createElement('img');
+          symbolLogo.src = getSymbolLogoUrl(symbol);
+          symbolLogo.alt = '';
+          Object.assign(symbolLogo.style, { width: '18px', height: '18px', borderRadius: '50%', objectFit: 'cover' });
+          symbolLogo.onerror = () => { symbolLogo.style.display = 'none'; };
+          const symbolLabel = document.createElement('span');
+          symbolLabel.textContent = symbol;
+          symbolSelector.append(symbolLogo, symbolLabel);
+          symbolSelector.onclick = () => nativeSymbolButton?.click();
+          periodBar.insertBefore(symbolSelector, periodBar.firstChild);
+        } else if (customBarsEnabled) {
+          const symbolSelector = periodBar.querySelector('.custom-symbol-selector') as HTMLButtonElement | null;
+          const symbolLogo = symbolSelector?.querySelector('img');
+          const symbolLabel = symbolSelector?.querySelector('span');
+          if (symbolSelector && symbolLogo && symbolLabel && symbolLabel.textContent !== symbol) {
+            symbolLogo.style.display = 'block';
+            symbolLogo.src = getSymbolLogoUrl(symbol);
+            symbolLabel.textContent = symbol;
+          }
         }
       }
-      if (drawingBarVisible) {
-        drawingBar = container.querySelector('.ticker-pen-pro-drawing-bar') as HTMLElement;
-        if (drawingBar && drawingBar.parentNode !== parentLayout) {
-          parentLayout.appendChild(drawingBar);
-        }
-      }
+      // When custom bars are enabled, SideToolPanel replaces the library's drawing bar.
     }
 
     // Set up MutationObserver on Chart 0 container to track when drawing bar visibility shifts
-    let mutationObserver: MutationObserver | null = null;
-    if (headerVisible && parentLayout) {
-      const checkDrawingBar = () => {
-        const db = parentLayout.querySelector('.ticker-pen-pro-drawing-bar') as HTMLElement;
-        const isVisible = db && db.style.display !== 'none' && getComputedStyle(db).display !== 'none';
-        if (isVisible) {
-          if (!parentLayout.classList.contains('drawing-bar-open')) {
-            parentLayout.classList.remove('drawing-bar-closed');
-            parentLayout.classList.add('drawing-bar-open');
-            window.dispatchEvent(new Event('resize'));
-          }
-        } else {
-          if (!parentLayout.classList.contains('drawing-bar-closed')) {
-            parentLayout.classList.remove('drawing-bar-open');
-            parentLayout.classList.add('drawing-bar-closed');
-            window.dispatchEvent(new Event('resize'));
-          }
-        }
-      };
-
-      checkDrawingBar();
-
-      mutationObserver = new MutationObserver(checkDrawingBar);
-      mutationObserver.observe(parentLayout, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
-    }
-
     // Find the correct core chart instance associated with this widget's container
     let activeCoreChartInstance: any = null;
     for (const coreChart of globalCoreCharts) {
@@ -5904,91 +7634,6 @@ export default function TickerPenProWidget({
                 // Do not animate those updates: the animation queued stale
                 // ranges during pan/zoom and made the price axis lag behind.
                 return originalSetRange.call(this, rangeVal);
-
-                this.__target_range_val__ = rangeVal;
-
-                if (!this.__smooth_scale_animating__) {
-                  this.__smooth_scale_animating__ = true;
-
-                  const animate = () => {
-                    if (!this.__smooth_scale_animating__) return;
-                    const target = this.__target_range_val__;
-                    const current = this.getRange ? this.getRange() : this._range;
-
-                    if (!target || !current) {
-                      this.__smooth_scale_animating__ = false;
-                      return;
-                    }
-
-                    const currentMin = current.from !== undefined ? current.from : current.min;
-                    const currentMax = current.to !== undefined ? current.to : current.max;
-                    const targetMin = target.from !== undefined ? target.from : target.min;
-                    const targetMax = target.to !== undefined ? target.to : target.max;
-
-                    const diffMin = Math.abs(targetMin - currentMin);
-                    const diffMax = Math.abs(targetMax - currentMax);
-                    const threshold = (targetMax - targetMin) * 0.0001;
-
-                    if (diffMin < threshold && diffMax < threshold) {
-                      this.__is_internal_smooth_set_range__ = true;
-                      originalSetRange.call(this, target);
-                      this._range = target;
-                      this._realRange = target;
-                      this.__is_internal_smooth_set_range__ = false;
-                      this.__smooth_scale_animating__ = false;
-
-                      const pane = this._parent || (this.getParent && this.getParent());
-                      const chart = pane?.getChart?.() || this._chartStore?._chart;
-                      if (chart && typeof chart.updatePane === "function") {
-                        chart.updatePane(4);
-                      } else {
-                        const charts = Array.from((window as any).globalCoreCharts || []);
-                        charts.forEach((c: any) => { if (c && typeof c.updatePane === "function") c.updatePane(4); });
-                      }
-                      return;
-                    }
-
-                    const ease = 0.18;
-                    const nextMin = currentMin + (targetMin - currentMin) * ease;
-                    const nextMax = currentMax + (targetMax - currentMax) * ease;
-
-                    const baseRange = this.getRange ? this.getRange() : undefined;
-                    const realFrom = typeof this.valueToRealValue === "function" ? this.valueToRealValue(nextMin, baseRange ? { range: baseRange } : undefined) : nextMin;
-                    const realTo = typeof this.valueToRealValue === "function" ? this.valueToRealValue(nextMax, baseRange ? { range: baseRange } : undefined) : nextMax;
-                    const displayFrom = typeof this.realValueToDisplayValue === "function" ? this.realValueToDisplayValue(realFrom, baseRange ? { range: baseRange } : undefined) : realFrom;
-                    const displayTo = typeof this.realValueToDisplayValue === "function" ? this.realValueToDisplayValue(realTo, baseRange ? { range: baseRange } : undefined) : realTo;
-
-                    const nextRangeVal = {
-                      from: nextMin,
-                      to: nextMax,
-                      range: nextMax - nextMin,
-                      realFrom,
-                      realTo,
-                      realRange: realTo - realFrom,
-                      displayFrom,
-                      displayTo,
-                      displayRange: displayTo - displayFrom
-                    };
-
-                    this.__is_internal_smooth_set_range__ = true;
-                    originalSetRange.call(this, nextRangeVal);
-                    this._range = nextRangeVal;
-                    this._realRange = nextRangeVal;
-                    this.__is_internal_smooth_set_range__ = false;
-
-                    const pane = this._parent || (this.getParent && this.getParent());
-                    const chart = pane?.getChart?.() || this._chartStore?._chart;
-                    if (chart && typeof chart.updatePane === "function") {
-                      chart.updatePane(4);
-                    } else {
-                      const charts = Array.from((window as any).globalCoreCharts || []);
-                      charts.forEach((c: any) => { if (c && typeof c.updatePane === "function") c.updatePane(4); });
-                    }
-
-                    requestAnimationFrame(animate);
-                  };
-                  requestAnimationFrame(animate);
-                }
               };
             }
           }
@@ -6033,9 +7678,10 @@ export default function TickerPenProWidget({
                   store._processDataLoad('forward');
                 }
               } else if (this._visibleRange) {
+                const isReplayFrozen = Boolean((activeCoreChartInstance as any)?.__replay_mode__ || (activeCoreChartInstance as any)?.__replay_selecting__);
                 const store = (activeCoreChartInstance as any)?._chartStore;
                 const totalBars = store?._dataList?.length || 0;
-                if (totalBars > 0 && this._visibleRange.to >= totalBars && store && !store._loading && typeof store._processDataLoad === 'function') {
+                if (!isReplayFrozen && totalBars > 0 && this._visibleRange.to >= totalBars && store && !store._loading && typeof store._processDataLoad === 'function') {
                   store._processDataLoad('backward');
                 }
               }
@@ -6080,15 +7726,20 @@ export default function TickerPenProWidget({
                 if (Number.isFinite(oldestTs)) {
                   activeDf.getHistoryKLineData(chartStore._symbol, chartStore._period, 0, oldestTs - 1)
                     .then((bars: any[]) => {
-                      const olderBars = (bars || []).filter((b: any) => b && Number(b.timestamp) < oldestTs);
+                      const isReplayActive = Boolean((activeCoreChartInstance as any)?.__replay_mode__);
+                      const olderRaw = ((isReplayActive && Array.isArray((activeDf as any).lastRawData) ? (activeDf as any).lastRawData : bars) || [])
+                        .filter((b: any) => b && Number(b.timestamp) < oldestTs);
+                      const olderBars = isReplayActive
+                        ? replayActionRef.current.onOlderHistoryLoaded(olderRaw)
+                        : (bars || []).filter((b: any) => b && Number(b.timestamp) < oldestTs);
                       if (typeof params.callback === 'function') {
-                        params.callback(olderBars, { forward: olderBars.length > 0, backward: true });
+                        params.callback(olderBars, { forward: olderBars.length > 0, backward: !isReplayActive });
                       }
                     })
                     .catch((err: any) => {
                       console.warn('Historical forward loader error:', err);
                       if (typeof params.callback === 'function') {
-                        params.callback([], { forward: false, backward: true });
+                        params.callback([], { forward: false, backward: !(activeCoreChartInstance as any)?.__replay_mode__ });
                       }
                     });
                   return;
@@ -6097,8 +7748,15 @@ export default function TickerPenProWidget({
               if (params.type === 'init') {
                 activeDf.getHistoryKLineData(chartStore._symbol, chartStore._period, 0, Date.now())
                   .then((bars: any[]) => {
+                    const isReplayActive = Boolean((activeCoreChartInstance as any)?.__replay_mode__);
+                    const rawForReplay = Array.isArray((activeDf as any).lastRawData) && (activeDf as any).lastRawData.length > 0
+                      ? (activeDf as any).lastRawData
+                      : (bars || []);
+                    const finalBars = isReplayActive
+                      ? replayActionRef.current.onInitDataLoaded(rawForReplay, bars || [])
+                      : (bars || []);
                     if (typeof params.callback === 'function') {
-                      params.callback(bars || [], { forward: true, backward: false });
+                      params.callback(finalBars, { forward: true, backward: false });
                     }
                   })
                   .catch(() => {
@@ -6157,11 +7815,17 @@ export default function TickerPenProWidget({
                     const currentPeriod = params.period || chartStore?._period || getActivePeriodFallback();
                     (datafeedRef.current as any)[String.fromCharCode(103, 101, 116, 72, 105, 115, 116, 111, 114, 121, 75, 76, 105, 110, 101, 68, 97, 116, 97)](currentSym, currentPeriod, 0, oldestTimestamp - 1)
                       .then((bars: any) => {
-                        const olderBars = (bars || []).filter((bar: any) => Number(bar.timestamp) < oldestTimestamp);
+                        const isReplayActive = Boolean((activeCoreChartInstance as any)?.__replay_mode__);
+                        const dfAny = datafeedRef.current as any;
+                        const olderRaw = ((isReplayActive && Array.isArray(dfAny?.lastRawData) ? dfAny.lastRawData : bars) || [])
+                          .filter((bar: any) => Number(bar.timestamp) < oldestTimestamp);
+                        const olderBars = isReplayActive
+                          ? replayActionRef.current.onOlderHistoryLoaded(olderRaw)
+                          : (bars || []).filter((bar: any) => Number(bar.timestamp) < oldestTimestamp);
                         const hasMore = olderBars.length > 0;
                         if (timeScaleStore) timeScaleStore.__has_more_historical_candles__ = hasMore;
                         if (chartStore && chartStore._dataLoadMore) chartStore._dataLoadMore.forward = hasMore;
-                        params.callback(olderBars, { forward: hasMore, backward: true });
+                        params.callback(olderBars, { forward: hasMore, backward: !isReplayActive });
                       })
                       .catch((error: any) => {
                         console.warn('Unable to load older candles:', error);
@@ -6172,6 +7836,11 @@ export default function TickerPenProWidget({
                   }
 
                   if (params?.type === 'backward') {
+                    if ((activeCoreChartInstance as any)?.__replay_mode__ || (activeCoreChartInstance as any)?.__replay_selecting__) {
+                      if (chartStore && chartStore._dataLoadMore) chartStore._dataLoadMore.backward = false;
+                      params.callback([], { forward: true, backward: false });
+                      return;
+                    }
                     const newestTimestamp = Number(params.timestamp);
                     if (!Number.isFinite(newestTimestamp) || !datafeedRef.current) {
                       params.callback([], { forward: true, backward: false });
@@ -6196,6 +7865,23 @@ export default function TickerPenProWidget({
                     return;
                   }
 
+                  if (params?.type === 'init' && (activeCoreChartInstance as any)?.__replay_mode__) {
+                    const wrappedParams = {
+                      ...params,
+                      callback: (bars: any[], more?: any) => {
+                        const dfAny = datafeedRef.current as any;
+                        const rawForReplay = Array.isArray(dfAny?.lastRawData) && dfAny.lastRawData.length > 0
+                          ? dfAny.lastRawData
+                          : (bars || []);
+                        const finalBars = replayActionRef.current.onInitDataLoaded(rawForReplay, bars || []);
+                        if (typeof params.callback === 'function') {
+                          params.callback(finalBars, { ...(more || {}), forward: true, backward: false });
+                        }
+                      },
+                    };
+                    return originalGetBars.call(val, wrappedParams);
+                  }
+
                   return originalGetBars.call(val, params);
                 };
               }
@@ -6215,6 +7901,8 @@ export default function TickerPenProWidget({
       activeCoreChartInstance.__zoom_history_stack__ = zoomHistoryRef.current;
       if (isActive || !(window as any).__active_chart_instance__) {
         (window as any).__active_chart_instance__ = activeCoreChartInstance;
+        (window as any).__active_chart_idx__ = idx;
+        (window as any).__active_chart_type__ = chartTypeRef.current;
       }
 
       // Snapping / Magnet mode wrapper for coordinate pixel conversion (native tools)
@@ -6403,12 +8091,189 @@ export default function TickerPenProWidget({
     if (chart && (isActive || !(window as any).__active_chart_widget__)) {
       (window as any).__active_chart_widget__ = chart;
     }
-    // Direct, high-precision TradingView-style zoom centered on cursor
+    // Smooth, frame-rate independent TradingView-style zoom centered on right edge / Y-axis
+    const WHEEL_MIN_BAR_SPACE = 0.6;
+    const WHEEL_MAX_BAR_SPACE = 300;
+    const WHEEL_SMOOTH_RATE = 18;
     let zoomRafId: number | null = null;
+    let targetBarSpace: number | null = null;
+    let lastObservedBarSpace: number | null = null;
+    let lastWheelFrameTime = 0;
+
+    let yZoomRafId: number | null = null;
+    let targetYZoomState: {
+      yAxis: any;
+      anchorPrice: number;
+      clampedRatio: number;
+      targetSpan: number;
+    } | null = null;
+    let lastYWheelFrameTime = 0;
+
+    const cancelWheelZoom = () => {
+      if (zoomRafId !== null) {
+        cancelAnimationFrame(zoomRafId);
+        zoomRafId = null;
+      }
+      if (yZoomRafId !== null) {
+        cancelAnimationFrame(yZoomRafId);
+        yZoomRafId = null;
+      }
+      targetBarSpace = null;
+      lastObservedBarSpace = null;
+      lastWheelFrameTime = 0;
+      targetYZoomState = null;
+      lastYWheelFrameTime = 0;
+      const coreChart = coreChartRef.current || activeCoreChartInstance;
+      if (coreChart) {
+        (coreChart as any).__zoom_animating__ = false;
+      }
+    };
+
+    if (activeCoreChartInstance) {
+      (activeCoreChartInstance as any).__cancel_wheel_zoom__ = cancelWheelZoom;
+    }
+
+    const applyBarSpaceAnchoredRight = (coreChart: any, timeScaleStore: any, barSpaceVal: number) => {
+      const anchorX = (timeScaleStore as any)._totalBarSpace || 1000;
+      if (typeof timeScaleStore.coordinateToFloatIndex === 'function' && typeof timeScaleStore.setBarSpace === 'function') {
+        const floatIndex = timeScaleStore.coordinateToFloatIndex(anchorX);
+        timeScaleStore.setBarSpace(barSpaceVal, () => {
+          timeScaleStore._lastBarRightSideDiffBarCount += floatIndex - timeScaleStore.coordinateToFloatIndex(anchorX);
+        });
+      } else if (typeof timeScaleStore.setBarSpace === 'function') {
+        timeScaleStore.setBarSpace(barSpaceVal);
+      } else if (typeof coreChart.setBarSpace === 'function') {
+        coreChart.setBarSpace(barSpaceVal);
+      }
+      coreChart.__user_panned_bar_count__ = timeScaleStore.getLastBarRightSideDiffBarCount();
+    };
+
+    const runWheelZoomFrame = (now: number) => {
+      zoomRafId = null;
+      const coreChart = coreChartRef.current || activeCoreChartInstance;
+      const chartStore = coreChart?._chartStore || (coreChart as any)?.chartStore;
+      const timeScaleStore = typeof chartStore?.getTimeScaleStore === 'function'
+        ? chartStore.getTimeScaleStore()
+        : chartStore?._timeScaleStore;
+
+      if (!coreChart || !timeScaleStore || targetBarSpace === null) {
+        cancelWheelZoom();
+        return;
+      }
+
+      const curBarSpace = typeof timeScaleStore.getBarSpace === 'function'
+        ? timeScaleStore.getBarSpace().bar
+        : (timeScaleStore._barSpace || 6);
+
+      if (!curBarSpace || curBarSpace <= 0) {
+        cancelWheelZoom();
+        return;
+      }
+
+      // Stop gracefully if another caller modified barSpace mid-animation
+      if (lastObservedBarSpace !== null && Math.abs(curBarSpace - lastObservedBarSpace) > Math.max(0.05, curBarSpace * 0.02)) {
+        targetBarSpace = null;
+        lastObservedBarSpace = null;
+        lastWheelFrameTime = 0;
+        (coreChart as any).__zoom_animating__ = false;
+        return;
+      }
+
+      const dtMs = lastWheelFrameTime ? Math.min(48, Math.max(4, now - lastWheelFrameTime)) : 16.67;
+      lastWheelFrameTime = now;
+      const alpha = 1 - Math.exp(-WHEEL_SMOOTH_RATE * (dtMs / 1000));
+
+      const curLog = Math.log(curBarSpace);
+      const tgtLog = Math.log(targetBarSpace);
+      const logDiff = tgtLog - curLog;
+      const settled = Math.abs(logDiff) < 0.0012;
+      const nextBarSpace = settled
+        ? targetBarSpace
+        : Math.exp(curLog + logDiff * alpha);
+
+      (coreChart as any).__zoom_animating__ = true;
+      (coreChart as any).__zoom_animating_time__ = Date.now();
+      applyBarSpaceAnchoredRight(coreChart, timeScaleStore, nextBarSpace);
+      emitViewportSyncFnRef.current?.();
+
+      const appliedBarSpace = typeof timeScaleStore.getBarSpace === 'function'
+        ? timeScaleStore.getBarSpace().bar
+        : (timeScaleStore._barSpace || nextBarSpace);
+      lastObservedBarSpace = appliedBarSpace;
+
+      if (settled || Math.abs(appliedBarSpace - curBarSpace) < 1e-6) {
+        targetBarSpace = null;
+        lastObservedBarSpace = null;
+        lastWheelFrameTime = 0;
+        (coreChart as any).__zoom_animating__ = false;
+        if (typeof coreChart.adjustPaneViewport === 'function') {
+          coreChart.adjustPaneViewport(false, true, true, true);
+        }
+        if (typeof coreChart.layout === 'function') {
+          coreChart.layout({ measureWidth: true, update: true, buildYAxisTick: true, forceBuildYAxisTick: true });
+        }
+        return;
+      }
+
+      zoomRafId = requestAnimationFrame(runWheelZoomFrame);
+    };
+
+    const runYWheelZoomFrame = (now: number) => {
+      yZoomRafId = null;
+      const coreChart = coreChartRef.current || activeCoreChartInstance;
+      const state = targetYZoomState;
+      if (!coreChart || !state || !state.yAxis) {
+        targetYZoomState = null;
+        lastYWheelFrameTime = 0;
+        return;
+      }
+
+      const range = typeof state.yAxis.getRange === 'function' ? state.yAxis.getRange() : null;
+      if (!range || !Number.isFinite(range.min) || !Number.isFinite(range.max)) {
+        targetYZoomState = null;
+        lastYWheelFrameTime = 0;
+        return;
+      }
+
+      const curSpan = Math.max(0.000001, range.max - range.min);
+      const dtMs = lastYWheelFrameTime ? Math.min(48, Math.max(4, now - lastYWheelFrameTime)) : 16.67;
+      lastYWheelFrameTime = now;
+      const alpha = 1 - Math.exp(-WHEEL_SMOOTH_RATE * (dtMs / 1000));
+
+      const curLog = Math.log(curSpan);
+      const tgtLog = Math.log(Math.max(0.000001, state.targetSpan));
+      const logDiff = tgtLog - curLog;
+      const settled = Math.abs(logDiff) < 0.0012;
+      const nextSpan = settled ? state.targetSpan : Math.exp(curLog + logDiff * alpha);
+
+      const newMin = state.anchorPrice - nextSpan * state.clampedRatio;
+      const newMax = state.anchorPrice + nextSpan * (1 - state.clampedRatio);
+      state.yAxis.setAutoCalcTickFlag?.(false);
+      state.yAxis.setRange({ min: newMin, max: newMax });
+      coreChart.layout?.({ update: true, buildYAxisTick: true });
+
+      if (settled) {
+        targetYZoomState = null;
+        lastYWheelFrameTime = 0;
+        return;
+      }
+      yZoomRafId = requestAnimationFrame(runYWheelZoomFrame);
+    };
 
     const handleWheelZoom = (e: WheelEvent) => {
       if (!container || !container.contains(e.target as Node)) return;
-      if (styles?.zoomEnabled === false) return;
+      const liveStyles = stylesRef.current || (typeof window !== 'undefined' ? (window as any).__chart_styles__ : null) || styles;
+      if (liveStyles?.zoomEnabled === false) return;
+
+      const targetEl = e.target as HTMLElement | null;
+      if (
+        targetEl &&
+        targetEl.closest(
+          '.custom-timeframe-dropdown-menu, .custom-charttype-dropdown-menu, .custom-indicators-popover-menu, .custom-fav-indicators-popover-menu, .custom-layers-dropdown-menu, .custom-layout-dropdown-menu, .custom-theme-dropdown-menu, .custom-tool-popover-menu, .custom-currency-dropdown-menu, .custom-replay-speed-menu, .custom-replay-controls-bar, .custom-replay-selecting-banner, [class*="modal"], .ticker-pen-pro-period-bar'
+        )
+      ) {
+        return;
+      }
 
       e.preventDefault();
       e.stopPropagation();
@@ -6434,87 +8299,81 @@ export default function TickerPenProWidget({
 
       const containerRect = container.getBoundingClientRect();
       const cursorX = e.clientX - containerRect.left;
-      const cursorY = e.clientY - containerRect.top;
       const mainWidth = (timeScaleStore as any)._totalBarSpace || (containerRect.width - 60);
+      const yAxisDom = typeof coreChart.getDom === 'function' ? coreChart.getDom('candle_pane', 'yAxis') : null;
+      const isOverYAxis = Boolean(
+        (yAxisDom && yAxisDom.contains(e.target as Node)) ||
+        (cursorX > mainWidth && cursorX <= containerRect.width)
+      );
 
-      // Check if mouse is hovering over the Y-axis price scale on the right (TradingView price scale zoom)
-      if (cursorX > mainWidth && cursorX <= containerRect.width) {
+      const clampedDelta = Math.max(-240, Math.min(240, rawDelta));
+
+      // Check if mouse is hovering over the Y-axis price scale (TradingView vertical scale zoom)
+      if (isOverYAxis) {
         try {
           const pane = coreChart.getPane?.() || (coreChart.getPanes?.() || [])[0];
           const yAxis = pane?.getYAxisComponentById?.('candle_pane') || coreChart.getYAxes?.({ paneId: 'candle_pane' })?.[0];
           if (yAxis && typeof yAxis.getRange === 'function' && typeof yAxis.setRange === 'function') {
             const range = yAxis.getRange();
             if (range && Number.isFinite(range.min) && Number.isFinite(range.max)) {
-              const rangeSpan = range.max - range.min;
-              const currentPrice = yAxis.convertFromPixel(cursorY);
+              const rangeSpan = Math.max(0.000001, range.max - range.min);
+              const yRect = yAxisDom?.getBoundingClientRect?.();
+              const localCursorY = yRect ? (e.clientY - yRect.top) : (e.clientY - containerRect.top);
+              const currentPrice = yAxis.convertFromPixel(localCursorY);
               const priceRatio = currentPrice != null ? (currentPrice - range.min) / rangeSpan : 0.5;
               const clampedRatio = Math.max(0.05, Math.min(0.95, priceRatio));
+              const anchorPrice = typeof currentPrice === 'number' && Number.isFinite(currentPrice)
+                ? currentPrice
+                : range.min + rangeSpan * clampedRatio;
 
-              const yZoomFactor = rawDelta < 0 ? 0.96 : 1.0416;
-              const newSpan = Math.max(0.000001, rangeSpan * yZoomFactor);
-              const newMin = currentPrice - newSpan * clampedRatio;
-              const newMax = currentPrice + newSpan * (1 - clampedRatio);
-              yAxis.setAutoCalcTickFlag(false);
-              yAxis.setRange({ min: newMin, max: newMax });
-              coreChart.layout({ update: true });
+              const yZoomFactor = Math.exp(clampedDelta * 0.00045);
+              const baseSpan = targetYZoomState ? targetYZoomState.targetSpan : rangeSpan;
+              const nextTargetSpan = Math.max(0.000001, baseSpan * yZoomFactor);
+
+              targetYZoomState = {
+                yAxis,
+                anchorPrice,
+                clampedRatio,
+                targetSpan: nextTargetSpan,
+              };
+              if (yZoomRafId === null) {
+                lastYWheelFrameTime = performance.now();
+                yZoomRafId = requestAnimationFrame(runYWheelZoomFrame);
+              }
               return;
             }
           }
         } catch (err) { }
       }
 
-      // 2. Main chart time-scale zoom: Exact TradingView-style cursor tracking and exponential speed
-      const speedMultiplier = typeof styles?.zoomSpeed === 'number' && styles.zoomSpeed > 0 ? styles.zoomSpeed : 1.5;
-      const clampedDelta = Math.max(-300, Math.min(300, rawDelta));
-      // Standard TradingView base speed: ~10% scale per discrete notch (continuous exponential scaling)
-      const zoomFactor = Math.exp(-clampedDelta * 0.001 * (speedMultiplier / 1.5));
+      // 2. Smooth exponential accumulation toward targetBarSpace with RAF easing
+      const speedMultiplier = typeof liveStyles?.zoomSpeed === 'number' && liveStyles.zoomSpeed > 0 ? liveStyles.zoomSpeed : 2;
+      const stepZoomFactor = Math.exp(-clampedDelta * 0.0011 * (speedMultiplier / 1.5));
 
       const currentBarSpace = typeof timeScaleStore.getBarSpace === 'function'
         ? timeScaleStore.getBarSpace().bar
         : (timeScaleStore._barSpace || 6);
 
-      // Clamp bar space within original TradingView boundaries (1.2px to 800px)
-      if (zoomFactor > 1 && currentBarSpace >= 800) return;
-      if (zoomFactor < 1 && currentBarSpace <= 1.2) return;
+      if (!currentBarSpace || currentBarSpace <= 0) return;
 
-      // 3. Right-to-Left zoom: Anchor zoom to the right edge of the chart
-      const totalBarSpace = (timeScaleStore as any)._totalBarSpace || mainWidth || 1000;
-      const zoomPoint = { x: totalBarSpace, y: cursorY };
+      const baseBarSpace = (targetBarSpace !== null && lastObservedBarSpace !== null && Math.abs(currentBarSpace - lastObservedBarSpace) <= Math.max(0.05, currentBarSpace * 0.02))
+        ? targetBarSpace
+        : currentBarSpace;
 
-      // Convert zoomFactor to step scale: barSpace * (1 + scale / 10) = barSpace * zoomFactor
-      // => scale = 10 * (zoomFactor - 1)
-      const step = 10 * (zoomFactor - 1);
+      if (stepZoomFactor > 1 && baseBarSpace >= WHEEL_MAX_BAR_SPACE) return;
+      if (stepZoomFactor < 1 && baseBarSpace <= WHEEL_MIN_BAR_SPACE) return;
 
-      try {
-        if (typeof timeScaleStore.zoom === 'function') {
-          timeScaleStore.zoom(step, zoomPoint);
-        } else if (typeof coreChart.zoom === 'function') {
-          coreChart.zoom(step, zoomPoint);
-        } else {
-          const newBarSpace = Math.max(1.2, Math.min(800, currentBarSpace * zoomFactor));
-          const currentBarCount = timeScaleStore.getLastBarRightSideDiffBarCount();
-          if (typeof timeScaleStore.setBarSpace === 'function') {
-            timeScaleStore.setBarSpace(newBarSpace);
-          } else if (typeof coreChart.setBarSpace === 'function') {
-            coreChart.setBarSpace(newBarSpace);
-          }
-          const newBarCount = (currentBarCount * currentBarSpace) / newBarSpace;
-          timeScaleStore.setLastBarRightSideDiffBarCount(newBarCount);
-        }
+      const nextTarget = Math.max(WHEEL_MIN_BAR_SPACE, Math.min(WHEEL_MAX_BAR_SPACE, baseBarSpace * stepZoomFactor));
+      if (Math.abs(nextTarget - currentBarSpace) < 1e-6) return;
 
-        // Cache the new bar count to prevent incoming data updates from resetting the zoom
-        coreChart.__user_panned_bar_count__ = timeScaleStore.getLastBarRightSideDiffBarCount();
+      targetBarSpace = nextTarget;
+      if (lastObservedBarSpace === null) {
+        lastObservedBarSpace = currentBarSpace;
+      }
 
-        // Force a full layout update so the candle pane redraws immediately
-        if (typeof coreChart.adjustPaneViewport === 'function') {
-          coreChart.adjustPaneViewport(false, true, true, true);
-        }
-        if (typeof coreChart.layout === 'function') {
-          coreChart.layout({ update: true });
-        }
-        resetYAxes();
-      } catch (err) {
-        console.warn('Error in wheel zoom:', err);
+      if (zoomRafId === null) {
+        lastWheelFrameTime = performance.now();
+        zoomRafId = requestAnimationFrame(runWheelZoomFrame);
       }
     };
 
@@ -6533,6 +8392,10 @@ export default function TickerPenProWidget({
       const origSetPeriod = activeCoreChartInstance.setPeriod;
       const origCreateIndicator = activeCoreChartInstance.createIndicator;
       const origRemoveIndicator = activeCoreChartInstance.removeIndicator;
+      const isIgnoredOverlayMutation = (opts: any) => (
+        Boolean((activeCoreChartInstance as any).__is_restoring_history__) ||
+        isInternalHistoryOverlay(opts, activeCoreChartInstance)
+      );
 
       activeCoreChartInstance.createOverlay = function (options: any) {
         if (options && typeof options === 'object') {
@@ -6574,7 +8437,7 @@ export default function TickerPenProWidget({
           if (!info) return;
           const overlay = info.overlay;
           if (!overlay) return;
-          if (overlay.name !== 'polyline' && overlay.name !== 'path') return;
+          if (overlay.name !== 'polyline' && overlay.name !== 'path' && overlay.name !== 'ghost-feed') return;
           if (!overlay.isDrawing()) return;
           if (!overlay.points || overlay.points.length < 2) return;
           // Remove the trailing "cursor" point that follows the mouse
@@ -6591,10 +8454,14 @@ export default function TickerPenProWidget({
 
         _completeProgressPolyline(activeCoreChartInstance);
         const res = origCreateOverlay.apply(this, arguments as any);
-        setTimeout(() => {
-          window.dispatchEvent(new CustomEvent('save-history-state'));
-          window.dispatchEvent(new CustomEvent('update-layer-panel'));
-        }, 50);
+        const createOpts = (arguments as any)?.[0];
+        const createName = typeof createOpts === 'string' ? createOpts : String(createOpts?.name || '');
+        if (!isIgnoredOverlayMutation(createOpts) && createName !== '') {
+          setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('save-history-state'));
+            window.dispatchEvent(new CustomEvent('update-layer-panel'));
+          }, 50);
+        }
         return res;
       };
 
@@ -6606,20 +8473,26 @@ export default function TickerPenProWidget({
           (window as any).__magnet_mode__ = options.mode;
         }
         const res = origOverrideOverlay.apply(this, arguments as any);
-        setTimeout(() => {
-          window.dispatchEvent(new CustomEvent('save-history-state'));
-          window.dispatchEvent(new CustomEvent('update-layer-panel'));
-        }, 50);
+        const optKeys = options && typeof options === 'object' ? Object.keys(options) : [];
+        const isModeOnlyChange = optKeys.length === 1 && optKeys[0] === 'mode';
+        if (!isIgnoredOverlayMutation(options) && !isModeOnlyChange) {
+          setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('save-history-state'));
+            window.dispatchEvent(new CustomEvent('update-layer-panel'));
+          }, 50);
+        }
         return res;
       };
 
       activeCoreChartInstance.removeOverlay = function (options: any) {
         logDiagnostic('removeOverlay called with options/filter:', options);
         const res = origRemoveOverlay.apply(this, arguments as any);
-        setTimeout(() => {
-          window.dispatchEvent(new CustomEvent('save-history-state'));
-          window.dispatchEvent(new CustomEvent('update-layer-panel'));
-        }, 50);
+        if (!isIgnoredOverlayMutation(options)) {
+          setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('save-history-state'));
+            window.dispatchEvent(new CustomEvent('update-layer-panel'));
+          }, 50);
+        }
         return res;
       };
 
@@ -6700,9 +8573,57 @@ export default function TickerPenProWidget({
         }
       };
 
+      const emitViewportSyncNow = () => {
+        if (isSyncingViewportRef.current || layoutRef.current === '1') return;
+        const sync = getLayoutSyncState();
+        if (!sync.scrollTime && !sync.dateRange) return;
+        const cc = getCoreChart();
+        if (!cc) return;
+        const bounds = readViewportTimestampBounds(cc, currentPeriodRef.current);
+        if (!bounds) return;
+        window.dispatchEvent(new CustomEvent('layout-sync-viewport', {
+          detail: {
+            sourceIdx: paneIdx,
+            ...bounds,
+            mode: sync.dateRange ? 'dateRange' : 'scrollTime',
+          } as LayoutSyncViewportDetail,
+        }));
+      };
+      emitViewportSyncFnRef.current = emitViewportSyncNow;
+      updateActiveDataFnRef.current = updateActiveDataSmoothly;
+
+      if (!(activeCoreChartInstance as any).__alertRemovePatched && typeof activeCoreChartInstance.removeOverlay === 'function') {
+        (activeCoreChartInstance as any).__alertRemovePatched = true;
+        const origRemoveOverlay = activeCoreChartInstance.removeOverlay.bind(activeCoreChartInstance);
+        activeCoreChartInstance.removeOverlay = (arg?: any) => {
+          const res = origRemoveOverlay(arg);
+          if (arg && typeof arg === 'object' && typeof arg.id === 'string' && arg.id) {
+            handleDrawingOverlayRemoved(arg.id);
+          } else if (typeof arg === 'string' && arg) {
+            handleDrawingOverlayRemoved(arg);
+          }
+          return res;
+        };
+      }
+
+      activeCoreChartInstance.subscribeAction('onScroll', emitViewportSyncNow);
+      activeCoreChartInstance.subscribeAction('onZoom', emitViewportSyncNow);
+
       activeCoreChartInstance.subscribeAction('onCrosshairChange', (params: any) => {
         const chartStore = (activeCoreChartInstance as any)._chartStore;
         const crosshairObj = chartStore ? chartStore.getCrosshair() : null;
+
+        if (crosshairObj && crosshairObj.paneId === 'candle_pane' && typeof crosshairObj.y === 'number' && Number.isFinite(crosshairObj.y)) {
+          try {
+            const conv = activeCoreChartInstance.convertFromPixel?.([{ y: crosshairObj.y }], { paneId: 'candle_pane' });
+            const val = Number(Array.isArray(conv) ? conv[0]?.value : conv?.value);
+            if (Number.isFinite(val) && val > 0) {
+              lastHoveredPriceRef.current = val;
+            }
+          } catch { }
+        } else if (!crosshairObj || typeof crosshairObj.x !== 'number') {
+          lastHoveredPriceRef.current = null;
+        }
 
         let dataIndex: number | null = null;
         if (crosshairObj && typeof crosshairObj.dataIndex === 'number' && crosshairObj.dataIndex >= 0) {
@@ -6750,6 +8671,31 @@ export default function TickerPenProWidget({
             }
           }
         }
+
+        if (!isSyncingCrosshairRef.current && layoutRef.current !== '1' && getLayoutSyncState().crosshair) {
+          if (!crosshairObj || typeof crosshairObj.x !== 'number' || !Number.isFinite(crosshairObj.x)) {
+            window.dispatchEvent(new CustomEvent('layout-sync-crosshair', {
+              detail: { sourceIdx: paneIdx, timestamp: null, hidden: true } as LayoutSyncCrosshairDetail,
+            }));
+          } else if (myDataList && typeof dataIndex === 'number' && dataIndex >= 0 && dataIndex < myDataList.length) {
+            const hoveredTs = Number(myDataList[dataIndex]?.timestamp);
+            if (Number.isFinite(hoveredTs)) {
+              let value: number | undefined;
+              if (typeof crosshairObj.y === 'number' && Number.isFinite(crosshairObj.y)) {
+                try {
+                  const pt = activeCoreChartInstance.convertFromPixel?.([{ x: crosshairObj.x, y: crosshairObj.y }], { paneId: 'candle_pane' });
+                  const ptObj = Array.isArray(pt) ? pt[0] : pt;
+                  if (ptObj && typeof ptObj.value === 'number' && Number.isFinite(ptObj.value)) {
+                    value = ptObj.value;
+                  }
+                } catch { }
+              }
+              window.dispatchEvent(new CustomEvent('layout-sync-crosshair', {
+                detail: { sourceIdx: paneIdx, timestamp: hoveredTs, value, hidden: false } as LayoutSyncCrosshairDetail,
+              }));
+            }
+          }
+        }
       });
     }
 
@@ -6757,6 +8703,8 @@ export default function TickerPenProWidget({
     // right-side chart area. It does not add candles or change price data.
     const futureTimeOverlayId = `future-time-scale-${Math.random().toString(36).slice(2)}`;
     let futureTimeOverlayCreated = false;
+    let lastFutureScaleKey = '';
+    let lastActiveBarKey = '';
     const syncFutureTimeScale = () => {
       const coreChart = getCoreChart();
       if (!coreChart || typeof coreChart.getDataList !== 'function') return;
@@ -6769,12 +8717,17 @@ export default function TickerPenProWidget({
       const interval = activeTimeframeMsRef.current || Number((window as any).__active_timeframe_ms__) || (lastTimestamp - previousTimestamp);
       if (!Number.isFinite(lastTimestamp) || !Number.isFinite(interval) || interval <= 0) return;
 
+      const lastClose = Number(dataList[lastIndex]?.close ?? 0);
+      const scaleKey = `${lastIndex}|${lastTimestamp}|${interval}|${lastClose}`;
+      if (futureTimeOverlayCreated && scaleKey === lastFutureScaleKey) return;
+      lastFutureScaleKey = scaleKey;
+
       const points = Array.from({ length: 10 }, (_, index) => {
         const step = (index + 1) * 4;
         return {
           dataIndex: lastIndex + step,
           timestamp: lastTimestamp + interval * step,
-          value: Number(dataList[lastIndex]?.close ?? 0)
+          value: lastClose
         };
       });
 
@@ -6801,10 +8754,24 @@ export default function TickerPenProWidget({
       const coreChart = getCoreChart();
       if (coreChart) {
         syncFutureTimeScale();
+        const rawBars = lastRawDataRef.current;
+        if (Array.isArray(rawBars) && rawBars.length > 0) {
+          updateLiveMarketPrice(rawBars[rawBars.length - 1]?.close);
+        } else {
+          const chartBars = coreChart.getDataList?.();
+          if (chartBars && chartBars.length > 0) {
+            updateLiveMarketPrice(chartBars[chartBars.length - 1]?.close);
+          }
+        }
         if (!isHoveringRef.current) {
           const list = coreChart.getDataList();
           if (list && list.length > 0) {
-            setActiveData(list[list.length - 1]);
+            const latest = list[list.length - 1];
+            const barKey = `${latest?.timestamp}|${latest?.open}|${latest?.high}|${latest?.low}|${latest?.close}|${latest?.volume}`;
+            if (barKey !== lastActiveBarKey) {
+              lastActiveBarKey = barKey;
+              setActiveData(latest);
+            }
           }
         }
 
@@ -6814,21 +8781,27 @@ export default function TickerPenProWidget({
           const indicators = coreChart.getIndicators();
           if (Array.isArray(indicators)) {
             indicators.forEach((ind: any) => {
+                // The footprint / order flow renderer is controlled as a chart type and is
+                // intentionally hidden from the user's study/indicator list.
+                if (ind.name === 'FOOTPRINT_OVERLAY' || ind.name === 'ORDERFLOW_OVERLAY') return;
               const paneId = ind.paneId;
-              const key = `${paneId}-${ind.name}`;
-              if (hiddenIndicatorsRef.current.has(key)) {
-                hiddenIndicatorsRef.current.delete(key);
+              const snapKey = ind.id || `${paneId}::${ind.name}`;
+              if (hiddenIndicatorsRef.current.has(snapKey)) {
+                hiddenIndicatorsRef.current.delete(snapKey);
               }
               list.push({
                 id: ind.id,
                 name: ind.name,
                 visible: ind.visible !== false,
-                paneId: paneId
+                paneId: paneId,
+                calcParams: Array.isArray(ind.calcParams) ? [...ind.calcParams] : undefined
               });
-              if (ind.name !== 'VOL OVERLAY') {
-                const hideVal = styles?.statusIndicatorValues === false;
+              const hideVal = styles?.statusIndicatorValues === false;
+              if (ind.name !== 'VOL OVERLAY' && ind.name !== 'VOL_DELTA_OVERLAY' && (ind as any).__patched_tooltip_hide_val__ !== hideVal) {
+                (ind as any).__patched_tooltip_hide_val__ = hideVal;
                 try {
                   coreChart.overrideIndicator({
+                    id: ind.id,
                     name: ind.name,
                     paneId: paneId,
                     createTooltipDataSource: () => ({
@@ -6843,12 +8816,13 @@ export default function TickerPenProWidget({
         } catch (e) { }
 
         // Append hidden indicators that were removed from the chart to collapse their panes
-        hiddenIndicatorsRef.current.forEach((key) => {
-          const [paneId, name] = key.split('-');
+        hiddenIndicatorsRef.current.forEach((snap) => {
           list.push({
-            name: name,
+            id: snap.id,
+            name: snap.name,
             visible: false,
-            paneId: paneId
+            paneId: snap.paneId,
+            calcParams: snap.calcParams ? [...snap.calcParams] : undefined
           });
         });
 
@@ -6909,9 +8883,11 @@ export default function TickerPenProWidget({
       };
 
       // Helper function to change timeframe on core, wrapper and React state synchronously
+      let currentPeriodButton: HTMLButtonElement | null = null;
       const changePeriod = (selectedPeriod: Period) => {
         captureAnchorTimestamp();
         setCurrentPeriod(selectedPeriod);
+        if (currentPeriodButton) currentPeriodButton.textContent = selectedPeriod.text;
         if (typeof window !== 'undefined') {
           (window as any).__active_period__ = selectedPeriod.text;
           (window as any).__active_timeframe_text__ = selectedPeriod.text;
@@ -6931,7 +8907,37 @@ export default function TickerPenProWidget({
             (chart as any).setPeriod(selectedPeriod);
           } catch (e) { }
         }
+        if (isLadderChartType(chartTypeRef.current)) {
+          // Let the new timeframe's candle data settle before fetching its matching intrabars.
+          const activeLadderType = chartTypeRef.current;
+          window.setTimeout(() => {
+            if (chartTypeRef.current === activeLadderType) applyChartTypeToCore(activeLadderType);
+          }, 700);
+        }
+        if (!isSyncingPeriodRef.current && layoutRef.current !== '1' && getLayoutSyncState().timeInterval) {
+          window.dispatchEvent(new CustomEvent('layout-sync-period', {
+            detail: { sourceIdx: paneIdx, period: { ...selectedPeriod } } as LayoutSyncPeriodDetail,
+          }));
+        }
       };
+      changePeriodFnRef.current = changePeriod;
+
+      const syncStarredPeriodButtons = () => {
+        const isLightTheme = isLightChrome();
+        const activeText = currentPeriodRef.current.text;
+        starredPeriodBar.querySelectorAll<HTMLButtonElement>('.custom-starred-period-btn').forEach(btn => {
+          const isAct = btn.textContent?.trim() === activeText;
+          btn.classList.toggle('selected', isAct);
+          if (isAct) {
+            btn.setAttribute('data-selected', 'true');
+          } else {
+            btn.removeAttribute('data-selected');
+          }
+          btn.style.backgroundColor = isAct ? (isLightTheme ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255,255,255,0.12)') : 'transparent';
+          btn.style.color = isAct ? (isLightTheme ? '#000000' : '#ffffff') : (isLightTheme ? '#131722' : '#d1d4dc');
+        });
+      };
+      syncStarredBtnsFnRef.current = syncStarredPeriodButtons;
 
       // Listen to clicks on the built-in period toolbar buttons to update currentPeriod state synchronously
       corePeriodBar.addEventListener('click', (e: MouseEvent) => {
@@ -6944,26 +8950,98 @@ export default function TickerPenProWidget({
             if (matchedPeriod) {
               logDiagnostic('Starred toolbar button clicked. Selecting period:', matchedPeriod.text, matchedPeriod);
               changePeriod(matchedPeriod);
+              syncStarredPeriodButtons();
             }
           }
         }
       });
+      // Drop the browser's persistent mouse focus after a toolbar click. This
+      // prevents focused button styling from looking like a stuck click state.
+      corePeriodBar.addEventListener('pointerup', (event: PointerEvent) => {
+        const button = (event.target as HTMLElement).closest('button');
+        if (!button) return;
+        requestAnimationFrame(() => {
+          corePeriodBar.querySelectorAll<HTMLButtonElement>('button').forEach(topButton => {
+            topButton.blur();
+            if (!topButton.classList.contains('custom-starred-period-btn')) {
+              topButton.classList.remove('selected');
+            }
+            topButton.setAttribute('data-click-shade-cleared', 'true');
+          });
+          syncStarredPeriodButtons();
+        });
+      });
+      corePeriodBar.addEventListener('pointerout', (event: PointerEvent) => {
+        const button = (event.target as HTMLElement).closest('button[data-click-shade-cleared]');
+        if (button && event.relatedTarget instanceof Node && button.contains(event.relatedTarget)) return;
+        button?.removeAttribute('data-click-shade-cleared');
+      });
 
       const dropdownParent = parentLayout || container;
+      // Native period buttons are hidden with the native bars, so mirror the
+      // user's starred quick periods in the custom top bar.
+      const starredPeriodBar = document.createElement('div');
+      starredPeriodBar.className = 'custom-starred-periods';
+      Object.assign(starredPeriodBar.style, {
+        display: customBarsEnabled ? 'inline-flex' : 'none',
+        alignItems: 'center',
+        gap: '2px',
+        marginLeft: '4px',
+      });
+      ALL_PERIODS.filter(period => starredPeriodsRef.current.includes(period.text)).forEach(period => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'custom-starred-period-btn';
+        button.textContent = period.text;
+        button.title = `${period.text} timeframe`;
+        const isLightTheme = isLightChrome();
+        const isInitialActive = currentPeriodRef.current.text === period.text;
+        if (isInitialActive) {
+          button.classList.add('selected');
+          button.setAttribute('data-selected', 'true');
+        }
+        Object.assign(button.style, {
+          height: '32px', padding: '0 8px', border: 'none', borderRadius: '6px',
+          background: isInitialActive ? (isLightTheme ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255,255,255,0.12)') : 'transparent',
+          color: isInitialActive ? (isLightTheme ? '#000000' : '#ffffff') : (isLightTheme ? '#131722' : '#d1d4dc'),
+          font: '500 13px Rubik, sans-serif', cursor: 'pointer', whiteSpace: 'nowrap',
+        });
+        button.onmouseenter = () => {
+          const light = isLightChrome();
+          button.style.backgroundColor = light ? '#ebedf2' : 'rgba(255,255,255,0.08)';
+          button.style.color = light ? '#000000' : '#ffffff';
+        };
+        button.onmouseleave = () => {
+          const light = isLightChrome();
+          const active = currentPeriodRef.current.text === period.text;
+          button.style.backgroundColor = active ? (light ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255,255,255,0.12)') : 'transparent';
+          button.style.color = active ? (light ? '#000000' : '#ffffff') : (light ? '#131722' : '#d1d4dc');
+        };
+        button.onclick = event => {
+          event.stopPropagation();
+          changePeriod(period);
+          syncStarredPeriodButtons();
+        };
+        starredPeriodBar.appendChild(button);
+      });
+
       // Create dropdown container
       const dropdownContainer = document.createElement('div');
       dropdownContainer.className = 'custom-period-dropdown-container';
       dropdownContainer.style.position = 'relative';
       dropdownContainer.style.display = 'inline-flex';
       dropdownContainer.style.alignItems = 'center';
-      dropdownContainer.style.marginLeft = '0px';
-      dropdownContainer.style.borderRadius = '4px';
-      dropdownContainer.style.transition = 'all 0.15s';
-      dropdownContainer.style.color = '#d1d4dc';
+      dropdownContainer.style.marginLeft = '4px';
+      dropdownContainer.style.height = '32px';
+      dropdownContainer.style.borderRadius = '6px';
+      dropdownContainer.style.overflow = 'hidden';
+      dropdownContainer.style.transition = 'background-color 0.15s, color 0.15s';
+      dropdownContainer.style.color = isLightChrome() ? '#131722' : '#d1d4dc';
       dropdownContainer.style.backgroundColor = 'transparent';
 
-      // Create arrow dropdown button right next to the timeframe selection buttons
+      // Create arrow dropdown button right next to the active timeframe label
       const arrowBtn = document.createElement('button');
+      arrowBtn.type = 'button';
       arrowBtn.className = 'custom-timeframes-arrow-btn';
       arrowBtn.style.background = 'transparent';
       arrowBtn.style.border = 'none';
@@ -6972,27 +9050,44 @@ export default function TickerPenProWidget({
       arrowBtn.style.display = 'inline-flex';
       arrowBtn.style.alignItems = 'center';
       arrowBtn.style.justifyContent = 'center';
-      arrowBtn.style.padding = '6px';
-      arrowBtn.style.width = '32px';
+      arrowBtn.style.padding = customBarsEnabled ? '0 5px 0 2px' : '6px';
+      arrowBtn.style.width = customBarsEnabled ? '22px' : '32px';
       arrowBtn.style.height = '32px';
-      arrowBtn.style.borderRadius = '6px';
-      arrowBtn.style.transition = 'all 0.15s';
+      arrowBtn.style.borderRadius = customBarsEnabled ? '0 6px 6px 0' : '6px';
+      arrowBtn.style.transition = 'color 0.15s';
       arrowBtn.title = 'More Timeframes';
-      arrowBtn.innerHTML = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none;"><polyline points="6 9 12 15 18 9"/></svg>`;
+      arrowBtn.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none;"><polyline points="6 9 12 15 18 9"/></svg>`;
 
+      if (customBarsEnabled) {
+        currentPeriodButton = document.createElement('button');
+        currentPeriodButton.type = 'button';
+        currentPeriodButton.className = 'custom-timeframe-current-btn';
+        currentPeriodButton.textContent = currentPeriodRef.current.text;
+        currentPeriodButton.title = 'Select timeframe';
+        Object.assign(currentPeriodButton.style, {
+          height: '32px', padding: '0 3px 0 8px', border: 'none', borderRadius: '6px 0 0 6px',
+          background: 'transparent', color: 'inherit', font: '500 13px Rubik, sans-serif', cursor: 'pointer',
+          display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap'
+        });
+        currentPeriodButton.onclick = (event) => { event.stopPropagation(); arrowBtn.click(); };
+        currentPeriodBtnRef.current = currentPeriodButton;
+        dropdownContainer.appendChild(currentPeriodButton);
+      }
       dropdownContainer.appendChild(arrowBtn);
 
       dropdownContainer.onmouseenter = () => {
         const isOpen = dropdownMenu.classList.contains('show-menu');
         if (!isOpen) {
-          dropdownContainer.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
-          dropdownContainer.style.color = '#ffffff';
+          const isLight = isLightChrome();
+          dropdownContainer.style.backgroundColor = isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)';
+          dropdownContainer.style.color = isLight ? '#000000' : '#ffffff';
         }
       };
       dropdownContainer.onmouseleave = () => {
         const isOpen = dropdownMenu.classList.contains('show-menu');
-        dropdownContainer.style.backgroundColor = isOpen ? 'rgba(41, 98, 255, 0.25)' : 'transparent';
-        dropdownContainer.style.color = isOpen ? '#ffffff' : '#d1d4dc';
+        const isLight = isLightChrome();
+        dropdownContainer.style.backgroundColor = isOpen ? (isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.16)') : 'transparent';
+        dropdownContainer.style.color = isOpen ? '#2962ff' : (isLight ? '#131722' : '#d1d4dc');
       };
 
       // Create dropdown popover list
@@ -7008,11 +9103,20 @@ export default function TickerPenProWidget({
       dropdownMenu.style.zIndex = '999999';
       dropdownMenu.style.minWidth = '130px';
 
+      const resetTimeframeTriggerStyle = () => {
+        const curIsLight = isLightChrome();
+        dropdownContainer.classList.remove('menu-open');
+        arrowBtn.classList.remove('active-arrow', 'custom-btn-active');
+        currentPeriodButton?.classList.remove('custom-btn-active');
+        dropdownContainer.style.color = curIsLight ? '#131722' : '#d1d4dc';
+        dropdownContainer.style.backgroundColor = 'transparent';
+      };
+
       // Helper to rebuild menu items with updated selection state
       const rebuildTimeframeMenu = () => {
         dropdownMenu.innerHTML = '';
         const currentPeriodText = chartInstanceRef.current?.getPeriod()?.text || '15m';
-        const isLight = typeof document !== 'undefined' && document.body.getAttribute('data-chrome-theme') === 'light';
+        const isLight = isLightChrome();
 
         ALL_PERIODS.forEach((p) => {
           const optionItem = document.createElement('div');
@@ -7024,12 +9128,12 @@ export default function TickerPenProWidget({
           optionItem.style.fontSize = '13px';
 
           const isSelected = p.text === currentPeriodText;
-          optionItem.style.color = isSelected ? (isLight ? '#000000' : '#2962ff') : (isLight ? '#131722' : '#d1d4dc');
+          optionItem.style.color = isSelected ? '#2962ff' : (isLight ? '#131722' : '#d1d4dc');
           optionItem.style.fontWeight = isSelected ? '700' : 'normal';
           optionItem.style.borderRadius = '4px';
           optionItem.style.margin = '2px 0';
           optionItem.style.transition = 'background-color 0.15s, color 0.15s';
-          optionItem.style.backgroundColor = isSelected ? (isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
+          optionItem.style.backgroundColor = isSelected ? (isLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
 
           // Timeframe text selection click
           const label = document.createElement('span');
@@ -7065,7 +9169,7 @@ export default function TickerPenProWidget({
           };
           starBtn.onmouseleave = (e) => {
             e.stopPropagation();
-            const curIsLight = typeof document !== 'undefined' && document.body.getAttribute('data-chrome-theme') === 'light';
+            const curIsLight = isLightChrome();
             const currentStarred = starredPeriodsRef.current.includes(p.text);
             starBtn.style.color = currentStarred ? '#f5c518' : (curIsLight ? '#b2b5be' : '#434651');
             const svg = starBtn.querySelector('svg');
@@ -7085,17 +9189,14 @@ export default function TickerPenProWidget({
               localStorage.setItem('chart_starred_periods', JSON.stringify(nextStarred));
               window.dispatchEvent(new CustomEvent('starred-periods-change', { detail: nextStarred }));
               dropdownMenu.classList.remove('show-menu');
-              const curIsLight = typeof document !== 'undefined' && document.body.getAttribute('data-chrome-theme') === 'light';
-              dropdownContainer.style.color = curIsLight ? '#131722' : '#d1d4dc';
-              dropdownContainer.style.backgroundColor = 'transparent';
-              arrowBtn.classList.remove('active-arrow');
+              resetTimeframeTriggerStyle();
             }
           };
 
           optionItem.appendChild(starBtn);
 
           optionItem.onmouseenter = () => {
-            const curIsLight = typeof document !== 'undefined' && document.body.getAttribute('data-chrome-theme') === 'light';
+            const curIsLight = isLightChrome();
             optionItem.style.backgroundColor = curIsLight ? '#f0f3fa' : '#2a2e39';
             optionItem.style.color = curIsLight ? '#000000' : '#ffffff';
             if (!starredPeriodsRef.current.includes(p.text)) {
@@ -7103,10 +9204,10 @@ export default function TickerPenProWidget({
             }
           };
           optionItem.onmouseleave = () => {
-            const curIsLight = typeof document !== 'undefined' && document.body.getAttribute('data-chrome-theme') === 'light';
+            const curIsLight = isLightChrome();
             const isSel = p.text === currentPeriodText;
-            optionItem.style.backgroundColor = isSel ? (curIsLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
-            optionItem.style.color = isSel ? (curIsLight ? '#000000' : '#2962ff') : (curIsLight ? '#131722' : '#d1d4dc');
+            optionItem.style.backgroundColor = isSel ? (curIsLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
+            optionItem.style.color = isSel ? '#2962ff' : (curIsLight ? '#131722' : '#d1d4dc');
             optionItem.style.fontWeight = isSel ? '700' : 'normal';
             if (!starredPeriodsRef.current.includes(p.text)) {
               starBtn.style.color = curIsLight ? '#b2b5be' : '#434651';
@@ -7117,11 +9218,9 @@ export default function TickerPenProWidget({
             const selectedPeriod = { ...p } as Period;
             logDiagnostic('dropdown option clicked. Selecting period:', selectedPeriod.text, selectedPeriod);
             changePeriod(selectedPeriod);
+            syncStarredPeriodButtons();
             dropdownMenu.classList.remove('show-menu');
-            const curIsLight = typeof document !== 'undefined' && document.body.getAttribute('data-chrome-theme') === 'light';
-            dropdownContainer.style.color = curIsLight ? '#131722' : '#d1d4dc';
-            dropdownContainer.style.backgroundColor = 'transparent';
-            arrowBtn.classList.remove('active-arrow');
+            resetTimeframeTriggerStyle();
           };
 
           dropdownMenu.appendChild(optionItem);
@@ -7141,11 +9240,11 @@ export default function TickerPenProWidget({
         const isOpen = dropdownMenu.classList.contains('show-menu');
         if (isOpen) {
           dropdownMenu.classList.remove('show-menu');
-          dropdownContainer.style.color = '#d1d4dc';
-          dropdownContainer.style.backgroundColor = 'transparent';
-          arrowBtn.classList.remove('active-arrow');
+          resetTimeframeTriggerStyle();
         } else {
+          announcePanelOpen('timeframe', 'menu');
           rebuildTimeframeMenu();
+          const isLight = isLightChrome();
           const rect = dropdownContainer.getBoundingClientRect();
           const parentRect = dropdownParent.getBoundingClientRect();
           const menuHeight = 350;
@@ -7163,21 +9262,45 @@ export default function TickerPenProWidget({
           }
           dropdownMenu.style.left = `${leftPos}px`;
           dropdownMenu.classList.add('show-menu');
-          dropdownContainer.style.color = '#ffffff';
-          dropdownContainer.style.backgroundColor = 'rgba(41, 98, 255, 0.25)';
-          arrowBtn.classList.add('active-arrow');
+          dropdownContainer.classList.add('menu-open');
+          arrowBtn.classList.add('active-arrow', 'custom-btn-active');
+          currentPeriodButton?.classList.add('custom-btn-active');
+          dropdownContainer.style.color = '#2962ff';
+          dropdownContainer.style.backgroundColor = isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)';
         }
       };
       arrowBtn.onclick = toggleTimeframeMenu;
 
-      // Close dropdown when clicking outside
+      // Close dropdown when clicking outside or another panel opens
       const closeDropdown = () => {
         dropdownMenu.classList.remove('show-menu');
-        dropdownContainer.style.color = '#d1d4dc';
-        dropdownContainer.style.backgroundColor = 'transparent';
-        arrowBtn.classList.remove('active-arrow');
+        resetTimeframeTriggerStyle();
       };
+      const unsubTimeframeCoordinator = subscribeCloseOtherPanels('timeframe', 'menu', closeDropdown);
+      const unsubTimeframeTheme = subscribeChromeTheme(() => {
+        syncStarredPeriodButtons();
+        if (dropdownMenu.classList.contains('show-menu')) {
+          rebuildTimeframeMenu();
+          dropdownContainer.style.color = '#2962ff';
+          dropdownContainer.style.backgroundColor = isLightChrome() ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)';
+        } else {
+          resetTimeframeTriggerStyle();
+        }
+      });
       document.addEventListener('click', closeDropdown);
+      const prevTimeframeCleanup = el.__custom_dropdown_cleanup__;
+      el.__custom_dropdown_cleanup__ = () => {
+        if (prevTimeframeCleanup) {
+          try { prevTimeframeCleanup(); } catch (err) { }
+        }
+        unsubTimeframeCoordinator();
+        unsubTimeframeTheme();
+        document.removeEventListener('click', closeDropdown);
+        if (dropdownMenu.parentNode) {
+          dropdownMenu.parentNode.removeChild(dropdownMenu);
+        }
+      };
+      if (customBarsEnabled) corePeriodBar.appendChild(starredPeriodBar);
       // Append after the last period option button
       const periodButtons = corePeriodBar.querySelectorAll('.period');
       if (periodButtons.length > 0) {
@@ -7187,12 +9310,19 @@ export default function TickerPenProWidget({
         // Fallback: append inside the bar
         corePeriodBar.appendChild(dropdownContainer);
       }
+      // Keep starred quick-selects immediately before the timeframe dropdown,
+      // regardless of where the library inserted its hidden native periods.
+      if (customBarsEnabled && dropdownContainer.parentNode === corePeriodBar) {
+        corePeriodBar.insertBefore(starredPeriodBar, dropdownContainer);
+      }
 
-      // ────────────────────────────────────────────────────────────
+      // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
       // Inject Chart Type Selector Button in period bar
-      // ────────────────────────────────────────────────────────────
+      // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
       const chartTypes = [
         { key: 'candle_solid', label: 'Candles', icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="8" y1="2" x2="8" y2="6"/><rect x="5" y="6" width="6" height="10" rx="1" fill="currentColor" stroke="none"/><line x1="8" y1="16" x2="8" y2="22"/><line x1="17" y1="2" x2="17" y2="8"/><rect x="14" y="8" width="6" height="8" rx="1" fill="currentColor" stroke="none"/><line x1="17" y1="16" x2="17" y2="22"/></svg>` },
+        { key: 'footprint', label: 'Volume Footprint', icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="4" width="7" height="4" fill="#f23645" stroke="none"/><rect x="11" y="4" width="8" height="4" fill="#089981" stroke="none"/><rect x="2" y="9" width="9" height="4" fill="#f23645" stroke="none"/><rect x="11" y="9" width="11" height="4" fill="#089981" stroke="none"/><rect x="6" y="14" width="5" height="4" fill="#f23645" stroke="none"/><rect x="11" y="14" width="7" height="4" fill="#089981" stroke="none"/><line x1="11" y1="2" x2="11" y2="21"/></svg>` },
+        { key: 'orderflow', label: 'Order Flow', icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="3" y="4" width="9" height="4" fill="#d45a16" stroke="none"/><rect x="3" y="9" width="9" height="4" fill="#eaecc6" stroke="none"/><rect x="3" y="14" width="9" height="4" fill="#1666b2" stroke="none"/><line x1="14" y1="3" x2="14" y2="20" stroke="#089981" stroke-width="1.8"/><rect x="16" y="4" width="4" height="3.5" fill="#787b86" stroke="none"/><rect x="16" y="9" width="6" height="3.5" fill="#dfb452" stroke="none"/><rect x="16" y="14" width="3" height="3.5" fill="#787b86" stroke="none"/></svg>` },
         { key: 'candle_stroke', label: 'Hollow Candles', icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="8" y1="2" x2="8" y2="6"/><rect x="5" y="6" width="6" height="10" rx="1"/><line x1="8" y1="16" x2="8" y2="22"/><line x1="17" y1="2" x2="17" y2="8"/><rect x="14" y="8" width="6" height="8" rx="1"/><line x1="17" y1="16" x2="17" y2="22"/></svg>` },
         { key: 'heikin_ashi', label: 'Heikin Ashi', icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="7" y1="2" x2="7" y2="6"/><rect x="4" y="6" width="6" height="10" rx="1" fill="currentColor" stroke="none"/><line x1="7" y1="16" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="7"/><rect x="14" y="7" width="6" height="10" rx="1" stroke="currentColor" stroke-width="1.5" fill="none"/><line x1="17" y1="17" x2="17" y2="22"/></svg>` },
         { key: 'ohlc', label: 'OHLC Bars', icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="8" y1="2" x2="8" y2="22"/><line x1="4" y1="7" x2="8" y2="7"/><line x1="8" y1="17" x2="12" y2="17"/><line x1="18" y1="4" x2="18" y2="20"/><line x1="14" y1="9" x2="18" y2="9"/><line x1="18" y1="15" x2="22" y2="15"/></svg>` },
@@ -7200,24 +9330,27 @@ export default function TickerPenProWidget({
         { key: 'area', label: 'Area', icon: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><defs><linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="currentColor" stop-opacity="0.4"/><stop offset="100%" stop-color="currentColor" stop-opacity="0.05"/></linearGradient></defs><path d="M2 20 L6 14 L10 16 L15 8 L22 12 L22 20 Z" fill="url(#areaGrad)"/><polyline points="2,20 6,14 10,16 15,8 22,12" stroke="currentColor" fill="none"/></svg>` }
       ];
 
+      // Divider line placed OUTSIDE the chart type trigger container so hover/active pills stay flush
+      const chartTypeDivider = document.createElement('div');
+      chartTypeDivider.className = 'custom-topbar-divider';
+      chartTypeDivider.style.width = '1px';
+      chartTypeDivider.style.height = '18px';
+      chartTypeDivider.style.backgroundColor = isLightChrome() ? '#e0e3eb' : 'rgba(255, 255, 255, 0.08)';
+      chartTypeDivider.style.margin = '0 6px';
+      chartTypeDivider.style.flexShrink = '0';
+
       const chartTypeContainer = document.createElement('div');
       chartTypeContainer.className = 'custom-charttype-dropdown-container';
       chartTypeContainer.style.position = 'relative';
       chartTypeContainer.style.display = 'inline-flex';
       chartTypeContainer.style.alignItems = 'center';
-      chartTypeContainer.style.marginLeft = '6px';
-      chartTypeContainer.style.borderRadius = '4px';
-      chartTypeContainer.style.transition = 'all 0.15s';
-      chartTypeContainer.style.color = '#d1d4dc';
+      chartTypeContainer.style.marginLeft = '0px';
+      chartTypeContainer.style.height = '32px';
+      chartTypeContainer.style.borderRadius = '6px';
+      chartTypeContainer.style.overflow = 'hidden';
+      chartTypeContainer.style.transition = 'background-color 0.15s, color 0.15s';
+      chartTypeContainer.style.color = isLightChrome() ? '#131722' : '#d1d4dc';
       chartTypeContainer.style.backgroundColor = 'transparent';
-
-      // Divider line
-      const chartTypeDivider = document.createElement('div');
-      chartTypeDivider.style.width = '1px';
-      chartTypeDivider.style.height = '14px';
-      chartTypeDivider.style.backgroundColor = 'rgba(255, 255, 255, 0.08)';
-      chartTypeDivider.style.marginRight = '8px';
-      chartTypeContainer.appendChild(chartTypeDivider);
 
       // Helper to check if item matches active chart type
       const isChartTypeMatch = (key: string, current: string) => {
@@ -7231,6 +9364,7 @@ export default function TickerPenProWidget({
       const currentType = chartTypes.find(t => isChartTypeMatch(t.key, chartTypeRef.current)) || chartTypes[0];
 
       const chartTypeMainBtn = document.createElement('button');
+      chartTypeMainBtn.type = 'button';
       chartTypeMainBtn.className = 'custom-charttype-main-btn';
       chartTypeMainBtn.style.background = 'transparent';
       chartTypeMainBtn.style.border = 'none';
@@ -7241,19 +9375,17 @@ export default function TickerPenProWidget({
       chartTypeMainBtn.style.display = 'flex';
       chartTypeMainBtn.style.alignItems = 'center';
       chartTypeMainBtn.style.gap = '6px';
-      chartTypeMainBtn.style.padding = '4px 8px';
+      chartTypeMainBtn.style.padding = '0 3px 0 8px';
       chartTypeMainBtn.style.height = '32px';
-      chartTypeMainBtn.style.borderTopLeftRadius = '6px';
-      chartTypeMainBtn.style.borderBottomLeftRadius = '6px';
-      chartTypeMainBtn.style.borderTopRightRadius = '0';
-      chartTypeMainBtn.style.borderBottomRightRadius = '0';
-      chartTypeMainBtn.style.transition = 'all 0.15s';
+      chartTypeMainBtn.style.borderRadius = '6px 0 0 6px';
+      chartTypeMainBtn.style.transition = 'color 0.15s';
       chartTypeMainBtn.title = 'Chart Type';
       chartTypeMainBtn.innerHTML = `
         <span class="charttype-btn-icon" style="display: inline-flex; align-items: center; justify-content: center; color: currentColor;">${currentType.icon}</span>
       `;
 
       const chartTypeArrowBtn = document.createElement('button');
+      chartTypeArrowBtn.type = 'button';
       chartTypeArrowBtn.className = 'custom-charttype-arrow-btn';
       chartTypeArrowBtn.style.background = 'transparent';
       chartTypeArrowBtn.style.border = 'none';
@@ -7262,15 +9394,13 @@ export default function TickerPenProWidget({
       chartTypeArrowBtn.style.display = 'inline-flex';
       chartTypeArrowBtn.style.alignItems = 'center';
       chartTypeArrowBtn.style.justifyContent = 'center';
-      chartTypeArrowBtn.style.padding = '4px';
-      chartTypeArrowBtn.style.width = '26px';
+      chartTypeArrowBtn.style.padding = '0 5px 0 2px';
+      chartTypeArrowBtn.style.width = '22px';
       chartTypeArrowBtn.style.height = '32px';
-      chartTypeArrowBtn.style.borderTopRightRadius = '6px';
-      chartTypeArrowBtn.style.borderBottomRightRadius = '6px';
-      chartTypeArrowBtn.style.borderTopLeftRadius = '0';
-      chartTypeArrowBtn.style.borderBottomLeftRadius = '0';
-      chartTypeArrowBtn.style.transition = 'all 0.15s';
-      chartTypeArrowBtn.innerHTML = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none;"><polyline points="6 9 12 15 18 9"/></svg>`;
+      chartTypeArrowBtn.style.borderRadius = '0 6px 6px 0';
+      chartTypeArrowBtn.style.transition = 'color 0.15s';
+      chartTypeArrowBtn.title = 'Chart Type';
+      chartTypeArrowBtn.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none;"><polyline points="6 9 12 15 18 9"/></svg>`;
 
       chartTypeContainer.appendChild(chartTypeMainBtn);
       chartTypeContainer.appendChild(chartTypeArrowBtn);
@@ -7278,14 +9408,16 @@ export default function TickerPenProWidget({
       chartTypeContainer.onmouseenter = () => {
         const isOpen = chartTypeMenu.classList.contains('show-menu');
         if (!isOpen) {
-          chartTypeContainer.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
-          chartTypeContainer.style.color = '#ffffff';
+          const isLight = isLightChrome();
+          chartTypeContainer.style.backgroundColor = isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)';
+          chartTypeContainer.style.color = isLight ? '#000000' : '#ffffff';
         }
       };
       chartTypeContainer.onmouseleave = () => {
         const isOpen = chartTypeMenu.classList.contains('show-menu');
-        chartTypeContainer.style.backgroundColor = isOpen ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
-        chartTypeContainer.style.color = isOpen ? '#2962ff' : '#d1d4dc';
+        const isLight = isLightChrome();
+        chartTypeContainer.style.backgroundColor = isOpen ? (isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.16)') : 'transparent';
+        chartTypeContainer.style.color = isOpen ? '#2962ff' : (isLight ? '#131722' : '#d1d4dc');
       };
 
       // Chart type dropdown menu
@@ -7300,21 +9432,334 @@ export default function TickerPenProWidget({
       chartTypeMenu.style.display = 'none';
       chartTypeMenu.style.zIndex = '999999';
       chartTypeMenu.style.minWidth = '160px';
+      chartTypeMenu.style.maxHeight = 'min(60vh, 420px)';
+      chartTypeMenu.style.overflowY = 'auto';
+
+      let footprintTradeSocket: WebSocket | null = null;
+      let footprintTradeSocketKey = '';
+      let footprintTradeReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+      let footprintTradeInvalidateTimer: ReturnType<typeof setTimeout> | null = null;
+      let footprintIntrabarRefreshTimer: ReturnType<typeof setInterval> | null = null;
+      let footprintIntrabarLoadVersion = 0;
+      const stopFootprintTradeStream = () => {
+        if (footprintTradeReconnectTimer) clearTimeout(footprintTradeReconnectTimer);
+        if (footprintTradeInvalidateTimer) clearTimeout(footprintTradeInvalidateTimer);
+        if (footprintIntrabarRefreshTimer) clearInterval(footprintIntrabarRefreshTimer);
+        footprintTradeReconnectTimer = null;
+        footprintTradeInvalidateTimer = null;
+        footprintIntrabarRefreshTimer = null;
+        footprintTradeSocketKey = '';
+        const socket = footprintTradeSocket;
+        footprintTradeSocket = null;
+        try { socket?.close(); } catch { }
+      };
+      const startFootprintTradeStream = (coreChart: any, symbol: any, period: Period, key: string, periodMs: number) => {
+        if (!String(symbol?.exchange || '').toUpperCase().includes('BINANCE') || !key || periodMs <= 0 || period?.timespan === 'week' || period?.timespan === 'month') {
+          stopFootprintTradeStream();
+          return;
+        }
+        if (footprintTradeSocketKey === key && footprintTradeSocket && footprintTradeSocket.readyState < WebSocket.CLOSING) return;
+        stopFootprintTradeStream();
+        footprintTradeSocketKey = key;
+        const bars = typeof coreChart.getDataList === 'function' ? coreChart.getDataList() || [] : [];
+        if (!bars.length) return;
+        const eligibleFrom = Number(bars[bars.length - 1].timestamp) + periodMs;
+        startVolumeFootprintTradeCapture(key, eligibleFrom);
+        let domainIndex = 0;
+        const connect = () => {
+          const currentSymbol = coreChart.getSymbol?.();
+          const currentPeriod = coreChart.getPeriod?.();
+          const currentKey = buildVolumeFootprintChartKey(currentSymbol, currentPeriod);
+          if (!isLadderChartType(chartTypeRef.current) || currentKey !== key) return;
+          const domain = WS_DOMAINS[domainIndex % WS_DOMAINS.length];
+          domainIndex++;
+          try {
+            const socket = new WebSocket(`wss://${domain}/ws/${String(symbol.ticker || '').toLowerCase().replace(/[^a-z0-9]/g, '')}@aggTrade`);
+            footprintTradeSocket = socket;
+            socket.onmessage = event => {
+              if (footprintTradeSocket !== socket || !isLadderChartType(chartTypeRef.current)) return;
+              try {
+                const trade = JSON.parse(event.data);
+                if (trade?.e !== 'aggTrade') return;
+                addVolumeFootprintTrade(key, {
+                  id: Number(trade.a), timestamp: Number(trade.T), price: Number(trade.p),
+                  volume: Number(trade.q), buy: trade.m !== true,
+                });
+                if (!footprintTradeInvalidateTimer) {
+                  footprintTradeInvalidateTimer = setTimeout(() => {
+                    footprintTradeInvalidateTimer = null;
+                    if (footprintTradeSocket === socket) coreChart.invalidate?.();
+                  }, 120);
+                }
+              } catch { }
+            };
+            socket.onclose = () => {
+              if (footprintTradeSocket !== socket) return;
+              footprintTradeSocket = null;
+              const liveBars = typeof coreChart.getDataList === 'function' ? coreChart.getDataList() || [] : [];
+              const liveLastTs = liveBars.length ? Number(liveBars[liveBars.length - 1]?.timestamp) : NaN;
+              if (Number.isFinite(liveLastTs)) markVolumeFootprintTradeGap(key, liveLastTs);
+              if (isLadderChartType(chartTypeRef.current) && footprintTradeSocketKey === key) {
+                footprintTradeReconnectTimer = setTimeout(connect, domainIndex % WS_DOMAINS.length === 0 ? 1500 : 250);
+              }
+            };
+            socket.onerror = () => { try { socket.close(); } catch { } };
+          } catch {
+            footprintTradeReconnectTimer = setTimeout(connect, 1000);
+          }
+        };
+        connect();
+      };
+
+      const resolveFootprintIntrabarSpec = (periodMs: number): { interval: string; stepMs: number; maxPages: number } | null => {
+        if (periodMs < 60_000) return null;
+        if (periodMs <= 60_000) return { interval: '1s', stepMs: 1_000, maxPages: 10 };
+        if (periodMs <= 3_600_000) return { interval: '1m', stepMs: 60_000, maxPages: 24 };
+        if (periodMs <= 14_400_000) return { interval: '5m', stepMs: 300_000, maxPages: 24 };
+        if (periodMs <= 86_400_000) return { interval: '15m', stepMs: 900_000, maxPages: 24 };
+        return { interval: '1h', stepMs: 3_600_000, maxPages: 24 };
+      };
+
+      const mapBinanceIntrabarRows = (rows: any[]) => rows
+        .map(row => {
+          const timestamp = Number(row?.[0]);
+          const volume = Number(row?.[5]);
+          const buyVolume = Number(row?.[9]);
+          if (!Number.isFinite(timestamp) || !Number.isFinite(volume)) return null;
+          const safeBuy = Number.isFinite(buyVolume) ? Math.max(0, Math.min(volume, buyVolume)) : undefined;
+          return {
+            timestamp,
+            open: Number(row[1]),
+            high: Number(row[2]),
+            low: Number(row[3]),
+            close: Number(row[4]),
+            volume,
+            buyVolume: safeBuy,
+            sellVolume: safeBuy !== undefined ? Math.max(0, volume - safeBuy) : undefined,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null);
 
       const applyChartTypeToCore = (cType: string) => {
+        const previousChartType = chartTypeRef.current;
         chartTypeRef.current = cType;
         const coreChart = getCoreChart();
         if (!coreChart) return;
+        (coreChart as any).__active_chart_type__ = cType;
 
-        // Apply raw data or Heikin Ashi transformed data
-        const rawData = (lastRawDataRef.current && lastRawDataRef.current.length > 0)
-          ? lastRawDataRef.current
-          : (datafeedRef.current?.lastRawData && datafeedRef.current.lastRawData.length > 0)
-            ? datafeedRef.current.lastRawData
-            : (coreChart ? ((coreChart as any).__last_raw_data__ || []) : []);
+        if (!isLadderChartType(cType)) {
+          footprintIntrabarLoadVersion++;
+          stopFootprintTradeStream();
+        }
+
+        if (isLadderChartType(cType)) {
+          if (!isLadderChartType(previousChartType)) invalidateVolumeFootprintAutoRowSize();
+          const loadVersion = ++footprintIntrabarLoadVersion;
+          const symbol = coreChart.getSymbol?.();
+          const period = coreChart.getPeriod?.();
+          const ticker = String(symbol?.ticker || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+          const periodMs = Number(period?.multiplier || 1) * (
+            period?.timespan === 'minute' ? 60_000 : period?.timespan === 'hour' ? 3_600_000 : period?.timespan === 'day' ? 86_400_000 : period?.timespan === 'week' ? 604_800_000 : period?.timespan === 'month' ? 2_592_000_000 : 0
+          );
+          const key = buildVolumeFootprintChartKey(symbol, period);
+          startFootprintTradeStream(coreChart, symbol, period, key, periodMs);
+
+          const intrabarSpec = resolveFootprintIntrabarSpec(periodMs);
+          const cache = (window as any).__volume_footprint_intrabar_cache__ as Map<string, any[]> | undefined;
+          const cachedBars = cache?.get(key);
+          if (cachedBars?.length) {
+            setVolumeFootprintIntrabars(key, cachedBars);
+            coreChart.invalidate?.();
+          }
+
+          const loadIntrabars = async () => {
+            if (!ticker || !String(symbol?.exchange || '').toUpperCase().includes('BINANCE') || !intrabarSpec) {
+              setVolumeFootprintIntrabars(key, []);
+              return;
+            }
+
+            // Wait briefly if switching timeframe/symbol is still populating chart bars.
+            let chartBars = typeof coreChart.getDataList === 'function' ? coreChart.getDataList() || [] : [];
+            if (!chartBars.length) {
+              await new Promise(resolve => setTimeout(resolve, 250));
+              if (loadVersion !== footprintIntrabarLoadVersion || !isLadderChartType(chartTypeRef.current)) return;
+              chartBars = typeof coreChart.getDataList === 'function' ? coreChart.getDataList() || [] : [];
+            }
+            if (!chartBars.length) return;
+
+            const startTime = Math.floor(Number(chartBars[0].timestamp) / intrabarSpec.stepMs) * intrabarSpec.stepMs;
+            const lastBar = chartBars[chartBars.length - 1];
+            const endTime = Number(lastBar.timestamp) + periodMs - 1;
+            if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || endTime <= startTime) return;
+
+            const byTs = new Map<number, any>();
+            let cursorEnd = Math.min(Date.now(), endTime);
+
+            // Walk backward from the latest bar so visible & recent candles always render first.
+            for (let page = 0; page < intrabarSpec.maxPages && cursorEnd >= startTime; page++) {
+              if (loadVersion !== footprintIntrabarLoadVersion || !isLadderChartType(chartTypeRef.current)) return;
+              const rows = await binanceFetch(
+                `/api/v3/klines?symbol=${encodeURIComponent(ticker)}&interval=${intrabarSpec.interval}&endTime=${Math.floor(cursorEnd)}&limit=1000`,
+                12000,
+              );
+              if (loadVersion !== footprintIntrabarLoadVersion || !isLadderChartType(chartTypeRef.current)) return;
+              if (!Array.isArray(rows) || !rows.length) break;
+
+              const mapped = mapBinanceIntrabarRows(rows);
+              for (const item of mapped) {
+                if (item.timestamp >= startTime) byTs.set(item.timestamp, item);
+              }
+
+              // Render the newest visible bars immediately after the first page returns.
+              if (page === 0 || page === 3 || page === intrabarSpec.maxPages - 1) {
+                const partial = [...byTs.values()].sort((a, b) => a.timestamp - b.timestamp);
+                setVolumeFootprintIntrabars(key, partial);
+                coreChart.invalidate?.();
+              }
+
+              const earliestTs = Number(rows[0]?.[0]);
+              if (!Number.isFinite(earliestTs) || earliestTs <= startTime || earliestTs >= cursorEnd || rows.length < 1000) break;
+              cursorEnd = earliestTs - 1;
+            }
+
+            if (loadVersion !== footprintIntrabarLoadVersion || !isLadderChartType(chartTypeRef.current)) return;
+            const results = [...byTs.values()].sort((a, b) => a.timestamp - b.timestamp);
+            if (results.length) {
+              const sharedCache = cache || new Map<string, any[]>();
+              sharedCache.set(key, results);
+              (window as any).__volume_footprint_intrabar_cache__ = sharedCache;
+              setVolumeFootprintIntrabars(key, results);
+              coreChart.invalidate?.();
+            }
+          };
+          void loadIntrabars().catch(error => console.warn('[Volume Footprint] Lower-timeframe data unavailable:', error));
+
+          // Keep the currently forming candle's sub-bar distribution fresh while streaming.
+          if (intrabarSpec && ticker && String(symbol?.exchange || '').toUpperCase().includes('BINANCE')) {
+            footprintIntrabarRefreshTimer = setInterval(async () => {
+              if (loadVersion !== footprintIntrabarLoadVersion || !isLadderChartType(chartTypeRef.current)) return;
+              const currentKey = buildVolumeFootprintChartKey(coreChart.getSymbol?.(), coreChart.getPeriod?.());
+              if (currentKey !== key) return;
+              try {
+                const recent = await binanceFetch(
+                  `/api/v3/klines?symbol=${encodeURIComponent(ticker)}&interval=${intrabarSpec.interval}&limit=30`,
+                  8000,
+                );
+                if (loadVersion !== footprintIntrabarLoadVersion || !isLadderChartType(chartTypeRef.current)) return;
+                if (Array.isArray(recent) && recent.length) {
+                  const mapped = mapBinanceIntrabarRows(recent);
+                  mergeVolumeFootprintIntrabars(key, mapped);
+                  const liveCache = (window as any).__volume_footprint_intrabar_cache__ as Map<string, any[]> | undefined;
+                  if (liveCache?.has(key)) {
+                    const mergedMap = new Map<number, any>();
+                    for (const item of liveCache.get(key)!) mergedMap.set(item.timestamp, item);
+                    for (const item of mapped) mergedMap.set(item.timestamp, item);
+                    liveCache.set(key, [...mergedMap.values()].sort((a, b) => a.timestamp - b.timestamp));
+                  }
+                  coreChart.invalidate?.();
+                }
+              } catch { /* ignore transient background poll errors */ }
+            }, 5000);
+          }
+        }
+
+        const chartStore = coreChart._chartStore || (coreChart as any).chartStore;
+        const timeScaleStore = typeof chartStore?.getTimeScaleStore === 'function' ? chartStore.getTimeScaleStore() : chartStore?._timeScaleStore;
+        const barSpaceValue = typeof timeScaleStore?.getBarSpace === 'function' ? timeScaleStore.getBarSpace().bar : (typeof coreChart.getBarSpace === 'function' ? coreChart.getBarSpace() : timeScaleStore?._barSpace);
+        const getRightOffsetPixels = () => {
+          if (typeof timeScaleStore?.getOffsetRightDistance === 'function') {
+            return Number(timeScaleStore.getOffsetRightDistance());
+          }
+          const count = typeof timeScaleStore?.getLastBarRightSideDiffBarCount === 'function'
+            ? Number(timeScaleStore.getLastBarRightSideDiffBarCount())
+            : Number(timeScaleStore?._lastBarRightSideDiffBarCount);
+          return count * Number(barSpaceValue || 0);
+        };
+        const setRightOffsetPixels = (pixels: number, barSpace: number) => {
+          if (!timeScaleStore || !Number.isFinite(pixels) || !Number.isFinite(barSpace) || barSpace <= 0) return;
+          if (typeof timeScaleStore.setLastBarRightSideDiffBarCount === 'function') {
+            timeScaleStore.setLastBarRightSideDiffBarCount(pixels / barSpace);
+            timeScaleStore._adjustVisibleRange?.();
+            coreChart.layout?.({ update: true, buildYAxisTick: true, cacheYAxisWidth: true });
+          }
+        };
+        if (isLadderChartType(cType)) {
+          const targetMinBarSpace = cType === 'orderflow' ? 84 : 64;
+          const ladderBarSpace = Math.max(Number(barSpaceValue) || targetMinBarSpace, targetMinBarSpace);
+          if (previousChartType && !isLadderChartType(previousChartType) && previousFootprintBarSpaceRef.current === null && Number.isFinite(Number(barSpaceValue))) {
+            previousFootprintBarSpaceRef.current = Number(barSpaceValue);
+            previousFootprintRightOffsetPxRef.current = getRightOffsetPixels();
+          }
+          if (!footprintAutoZoomAppliedRef.current || (previousChartType !== cType && Number(barSpaceValue) < ladderBarSpace)) {
+            footprintAutoZoomAppliedRef.current = true;
+            if (Number(barSpaceValue) < ladderBarSpace) {
+              try {
+                if (typeof timeScaleStore?.setBarSpace === 'function') timeScaleStore.setBarSpace(ladderBarSpace);
+                else coreChart.setBarSpace?.(ladderBarSpace);
+              } catch { /* Keep the current spacing if the chart is still mounting. */ }
+              if (previousFootprintRightOffsetPxRef.current !== null) {
+                setRightOffsetPixels(previousFootprintRightOffsetPxRef.current, ladderBarSpace);
+              }
+            }
+          }
+        } else {
+          footprintAutoZoomAppliedRef.current = false;
+          if (previousFootprintBarSpaceRef.current !== null || (isLadderChartType(previousChartType) && Number(barSpaceValue) >= 32)) {
+            try {
+              const globalStyles = (typeof window !== 'undefined' ? (window as any).__chart_styles__ : null) || {};
+              const fallback = getChartTypeViewportDefaults(cType, globalStyles.marginRight);
+              const restoreBarSpace = previousFootprintBarSpaceRef.current ?? fallback.barSpace;
+              if (typeof timeScaleStore?.setBarSpace === 'function') timeScaleStore.setBarSpace(restoreBarSpace);
+              else coreChart.setBarSpace?.(restoreBarSpace);
+              if (previousFootprintRightOffsetPxRef.current !== null) {
+                setRightOffsetPixels(previousFootprintRightOffsetPxRef.current, restoreBarSpace);
+              } else {
+                timeScaleStore?.setLastBarRightSideDiffBarCount?.(fallback.rightOffsetBars);
+                timeScaleStore?._adjustVisibleRange?.();
+              }
+            } catch { /* The chart may already have been replaced. */ }
+            previousFootprintBarSpaceRef.current = null;
+            previousFootprintRightOffsetPxRef.current = null;
+          }
+        }
+
+        // Footprint & Order Flow are chart types. Their private renderers replace native candles
+        // and are kept out of the user's indicator/study list.
+        try {
+          const desiredOverlayName = cType === 'orderflow'
+            ? 'ORDERFLOW_OVERLAY'
+            : cType === 'footprint'
+              ? 'FOOTPRINT_OVERLAY'
+              : null;
+          for (const overlayName of ['FOOTPRINT_OVERLAY', 'ORDERFLOW_OVERLAY']) {
+            const existing = (coreChart.getIndicators?.({ name: overlayName, paneId: 'candle_pane' }) || []) as any[];
+            if (overlayName === desiredOverlayName) {
+              if (existing.length === 0) {
+                coreChart.createIndicator?.({ id: `${overlayName.toLowerCase()}_main`, name: overlayName, paneId: 'candle_pane' }, true);
+              } else if (existing.length > 1) {
+                existing.slice(1).forEach(ind => coreChart.removeIndicator?.({ id: ind.id, paneId: 'candle_pane' }));
+              }
+            } else if (existing.length > 0) {
+              coreChart.removeIndicator?.({ name: overlayName, paneId: 'candle_pane' });
+            }
+          }
+        } catch { /* The chart may still be initializing. */ }
+
+        // Apply raw data or Heikin Ashi transformed data (preserving active Replay slice)
+        const isReplayCut = replayStatusRef.current === 'active' && replayAllRawBarsRef.current.length > 0 && replayCurrentIndexRef.current >= 0;
+        const rawData = isReplayCut
+          ? replayAllRawBarsRef.current.slice(0, replayCurrentIndexRef.current + 1)
+          : (lastRawDataRef.current && lastRawDataRef.current.length > 0)
+            ? lastRawDataRef.current
+            : (datafeedRef.current?.lastRawData && datafeedRef.current.lastRawData.length > 0)
+              ? datafeedRef.current.lastRawData
+              : (coreChart ? ((coreChart as any).__last_raw_data__ || []) : []);
         
-        if (rawData.length > 0) {
-          lastRawDataRef.current = rawData;
+        // Reapplying identical OHLC data resets the chart's visible ranges and
+        // creates a price-scale gap when switching to/from footprint. Only
+        // replace the data when Heikin Ashi actually changes the OHLC values.
+        if (rawData.length > 0) lastRawDataRef.current = rawData;
+        if (rawData.length > 0 && (cType === 'heikin_ashi' || previousChartType === 'heikin_ashi')) {
           if (typeof coreChart.applyNewData === 'function') {
             if (cType === 'heikin_ashi') {
               coreChart.applyNewData(transformToHeikinAshi(rawData), true);
@@ -7327,6 +9772,7 @@ export default function TickerPenProWidget({
         const isLineType = cType === 'line';
         const isAreaType = cType === 'area';
         const mappedCandleType = (isLineType || isAreaType) ? 'area' : (['candle_solid', 'candle_stroke', 'candle_up_stroke', 'candle_down_stroke', 'ohlc'].includes(cType) ? cType : 'candle_solid');
+        const nativeCandleVisibility = isLadderChartType(cType) ? 'rgba(0,0,0,0)' : undefined;
 
         const globalStyles = (typeof window !== 'undefined' ? (window as any).__chart_styles__ : null) || {};
 
@@ -7335,12 +9781,12 @@ export default function TickerPenProWidget({
             candle: {
               type: mappedCandleType as any,
               bar: {
-                upColor: globalStyles.candleUpColor || '#089981',
-                downColor: globalStyles.candleDownColor || '#f23645',
-                upBorderColor: globalStyles.candleUpBorderColor || globalStyles.candleUpColor || '#089981',
-                downBorderColor: globalStyles.candleDownBorderColor || globalStyles.candleDownColor || '#f23645',
-                upWickColor: globalStyles.candleUpWickColor || globalStyles.candleUpColor || '#089981',
-                downWickColor: globalStyles.candleDownWickColor || globalStyles.candleDownColor || '#f23645',
+                upColor: nativeCandleVisibility || globalStyles.candleUpColor || '#089981',
+                downColor: nativeCandleVisibility || globalStyles.candleDownColor || '#f23645',
+                upBorderColor: nativeCandleVisibility || globalStyles.candleUpBorderColor || globalStyles.candleUpColor || '#089981',
+                downBorderColor: nativeCandleVisibility || globalStyles.candleDownBorderColor || globalStyles.candleDownColor || '#f23645',
+                upWickColor: nativeCandleVisibility || globalStyles.candleUpWickColor || globalStyles.candleUpColor || '#089981',
+                downWickColor: nativeCandleVisibility || globalStyles.candleDownWickColor || globalStyles.candleDownColor || '#f23645',
               },
               priceMark: {
                 last: {
@@ -7369,6 +9815,13 @@ export default function TickerPenProWidget({
       // Helper to rebuild menu items with updated selection state
       const rebuildChartTypeMenu = () => {
         chartTypeMenu.innerHTML = '';
+        const isLight = isLightChrome();
+        const defaultText = isLight ? '#131722' : '#d1d4dc';
+        const defaultIcon = isLight ? '#5d606b' : '#868993';
+        const hoverBg = isLight ? '#f0f3fa' : '#2a2e39';
+        const hoverText = isLight ? '#000000' : '#ffffff';
+        const activeBg = isLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)';
+
         chartTypes.forEach((ct) => {
           const optItem = document.createElement('div');
           const isSel = isChartTypeMatch(ct.key, chartTypeRef.current);
@@ -7378,11 +9831,13 @@ export default function TickerPenProWidget({
           optItem.style.padding = '8px 12px';
           optItem.style.cursor = 'pointer';
           optItem.style.fontSize = '13px';
-          optItem.style.color = isSel ? '#2962ff' : '#d1d4dc';
+          optItem.style.color = isSel ? '#2962ff' : defaultText;
           optItem.style.borderRadius = '4px';
           optItem.style.margin = '2px 0';
           optItem.style.transition = 'background-color 0.15s, color 0.15s';
-          optItem.style.backgroundColor = isSel ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
+          optItem.style.backgroundColor = isSel ? activeBg : 'transparent';
+          if (ct.key === 'footprint') optItem.title = 'Volume Footprint (Buy/Sell, Delta, Total, Ladder, POC, Value Area, Imbalances & Summary Table).';
+          if (ct.key === 'orderflow') optItem.title = 'Order Flow (Thermal Bid x Ask Heatmap, Center Candle, Volume Profile & Delta Summary Table).';
 
           const ico = document.createElement('span');
           ico.style.display = 'inline-flex';
@@ -7390,7 +9845,7 @@ export default function TickerPenProWidget({
           ico.style.justifyContent = 'center';
           ico.style.width = '18px';
           ico.style.height = '18px';
-          ico.style.color = isSel ? '#2962ff' : '#868993';
+          ico.style.color = isSel ? '#2962ff' : defaultIcon;
           ico.innerHTML = ct.icon;
           optItem.appendChild(ico);
 
@@ -7408,42 +9863,53 @@ export default function TickerPenProWidget({
           }
 
           optItem.onmouseenter = () => {
-            optItem.style.backgroundColor = '#2a2e39';
-            optItem.style.color = '#ffffff';
-            ico.style.color = '#ffffff';
+            optItem.style.backgroundColor = hoverBg;
+            optItem.style.color = hoverText;
+            ico.style.color = hoverText;
           };
           optItem.onmouseleave = () => {
             const curSel = isChartTypeMatch(ct.key, chartTypeRef.current);
-            optItem.style.backgroundColor = curSel ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
-            optItem.style.color = curSel ? '#2962ff' : '#d1d4dc';
-            ico.style.color = curSel ? '#2962ff' : '#868993';
+            const curLight = isLightChrome();
+            optItem.style.backgroundColor = curSel ? (curLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
+            optItem.style.color = curSel ? '#2962ff' : (curLight ? '#131722' : '#d1d4dc');
+            ico.style.color = curSel ? '#2962ff' : (curLight ? '#5d606b' : '#868993');
           };
 
           optItem.onclick = (ev) => {
             ev.stopPropagation();
             let targetKey = ct.key;
             if (ct.key === 'candle_stroke') {
-              const savedHollow = localStorage.getItem('hollow_candle_type');
-              targetKey = (savedHollow && ['candle_stroke', 'candle_up_stroke', 'candle_down_stroke'].includes(savedHollow))
-                ? savedHollow
-                : 'candle_stroke';
+              targetKey = getSavedHollowCandleType(idx);
             }
-            chartTypeRef.current = targetKey;
             setChartType(targetKey);
-            localStorage.setItem('chart_type', targetKey);
+            saveChartType(idx, targetKey);
+            if (isActiveRef.current && typeof window !== 'undefined') {
+              (window as any).__active_chart_idx__ = idx;
+              (window as any).__active_chart_type__ = targetKey;
+            }
 
             applyChartTypeToCore(targetKey);
 
             const btnIco = chartTypeContainer.querySelector('.charttype-btn-icon');
             if (btnIco) { btnIco.innerHTML = ct.icon; }
-            chartTypeMenu.classList.remove('show-menu');
-            chartTypeArrowBtn.classList.remove('active-arrow');
+            closeChartTypeMenu();
             rebuildChartTypeMenu();
-            window.dispatchEvent(new CustomEvent('chart-type-changed', { detail: targetKey }));
+            window.dispatchEvent(new CustomEvent('chart-type-changed', {
+              detail: { chartType: targetKey, chartIdx: idx, source: 'menu' },
+            }));
           };
 
           chartTypeMenu.appendChild(optItem);
         });
+      };
+
+      const resetChartTypeTriggerStyle = () => {
+        const isLight = isLightChrome();
+        chartTypeContainer.classList.remove('menu-open');
+        chartTypeMainBtn.classList.remove('custom-btn-active');
+        chartTypeArrowBtn.classList.remove('active-arrow', 'custom-btn-active');
+        chartTypeContainer.style.color = isLight ? '#131722' : '#d1d4dc';
+        chartTypeContainer.style.backgroundColor = 'transparent';
       };
 
       rebuildChartTypeMenu();
@@ -7456,14 +9922,14 @@ export default function TickerPenProWidget({
         const isOpen = chartTypeMenu.classList.contains('show-menu');
         if (isOpen) {
           chartTypeMenu.classList.remove('show-menu');
-          chartTypeContainer.style.color = '#d1d4dc';
-          chartTypeContainer.style.backgroundColor = 'transparent';
-          chartTypeArrowBtn.classList.remove('active-arrow');
+          resetChartTypeTriggerStyle();
         } else {
+          announcePanelOpen('charttype', 'menu');
           rebuildChartTypeMenu();
+          const isLight = isLightChrome();
           const rect = chartTypeContainer.getBoundingClientRect();
           const parentRect = dropdownParent.getBoundingClientRect();
-          const menuHeight = 220;
+          const menuHeight = 280;
           const spaceBelow = window.innerHeight - rect.bottom;
           const spaceAbove = rect.top;
           if (spaceBelow < menuHeight && spaceAbove > spaceBelow) {
@@ -7478,9 +9944,11 @@ export default function TickerPenProWidget({
           }
           chartTypeMenu.style.left = `${leftPos}px`;
           chartTypeMenu.classList.add('show-menu');
+          chartTypeContainer.classList.add('menu-open');
+          chartTypeMainBtn.classList.add('custom-btn-active');
+          chartTypeArrowBtn.classList.add('active-arrow', 'custom-btn-active');
           chartTypeContainer.style.color = '#2962ff';
-          chartTypeContainer.style.backgroundColor = 'rgba(41, 98, 255, 0.15)';
-          chartTypeArrowBtn.classList.add('active-arrow');
+          chartTypeContainer.style.backgroundColor = isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)';
         }
       };
       chartTypeMainBtn.onclick = toggleChartTypeMenu;
@@ -7488,16 +9956,55 @@ export default function TickerPenProWidget({
 
       const closeChartTypeMenu = () => {
         chartTypeMenu.classList.remove('show-menu');
-        chartTypeContainer.style.color = '#d1d4dc';
-        chartTypeContainer.style.backgroundColor = 'transparent';
-        chartTypeArrowBtn.classList.remove('active-arrow');
+        resetChartTypeTriggerStyle();
       };
+      closeChartTypeMenuRef.current = closeChartTypeMenu;
+      const unsubChartTypeCoordinator = subscribeCloseOtherPanels('charttype', 'menu', closeChartTypeMenu);
+      const unsubChartTypeTheme = subscribeChromeTheme(() => {
+        if (chartTypeMenu.classList.contains('show-menu')) {
+          rebuildChartTypeMenu();
+          chartTypeContainer.style.color = '#2962ff';
+          chartTypeContainer.style.backgroundColor = isLightChrome() ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)';
+        } else {
+          resetChartTypeTriggerStyle();
+        }
+      });
       document.addEventListener('click', closeChartTypeMenu);
+      const prevChartTypeCleanup = el.__custom_dropdown_cleanup__;
+      el.__custom_dropdown_cleanup__ = () => {
+        if (prevChartTypeCleanup) {
+          try { prevChartTypeCleanup(); } catch (err) { }
+        }
+        if (closeChartTypeMenuRef.current === closeChartTypeMenu) {
+          closeChartTypeMenuRef.current = null;
+        }
+        unsubChartTypeCoordinator();
+        unsubChartTypeTheme();
+        document.removeEventListener('click', closeChartTypeMenu);
+        if (chartTypeMenu.parentNode) {
+          chartTypeMenu.parentNode.removeChild(chartTypeMenu);
+        }
+      };
 
       const handleExternalChartTypeChange = (e: any) => {
-        const newType = e?.detail || localStorage.getItem('chart_type') || 'candle_solid';
-        chartTypeRef.current = newType;
+        const detail = e?.detail as (ChartTypeChangedDetail & { source?: string }) | string | undefined;
+        let rawType: string | undefined;
+        if (detail && typeof detail === 'object') {
+          if (detail.chartIdx !== undefined && detail.chartIdx !== idx) return;
+          if (detail.chartIdx === undefined && layoutRef.current && layoutRef.current !== '1' && !isActiveRef.current) return;
+          if (detail.source === 'menu' && detail.chartIdx === idx) return;
+          rawType = detail.chartType;
+        } else {
+          if (layoutRef.current && layoutRef.current !== '1' && !isActiveRef.current) return;
+          rawType = typeof detail === 'string' ? detail : undefined;
+        }
+        const newType = rawType || getSavedChartType(idx, 'candle_solid');
         setChartType(newType);
+        saveChartType(idx, newType);
+        if (isActiveRef.current && typeof window !== 'undefined') {
+          (window as any).__active_chart_idx__ = idx;
+          (window as any).__active_chart_type__ = newType;
+        }
         applyChartTypeToCore(newType);
         const matchingType = chartTypes.find(t => isChartTypeMatch(t.key, newType)) || chartTypes[0];
         const btnIcon = chartTypeContainer.querySelector('.charttype-btn-icon');
@@ -7507,11 +10014,24 @@ export default function TickerPenProWidget({
         rebuildChartTypeMenu();
       };
       window.addEventListener('chart-type-changed', handleExternalChartTypeChange);
+      let footprintRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+      const refreshFootprintForSymbol = (event?: Event) => {
+        if (!isLadderChartType(chartTypeRef.current)) return;
+        const immediate = Boolean((event as CustomEvent)?.detail?.immediate);
+        if (footprintRefreshTimer) clearTimeout(footprintRefreshTimer);
+        footprintRefreshTimer = window.setTimeout(() => {
+          footprintRefreshTimer = null;
+          if (isLadderChartType(chartTypeRef.current)) applyChartTypeToCore(chartTypeRef.current);
+        }, immediate ? 60 : 500);
+      };
+      window.addEventListener('refresh-volume-footprint-data', refreshFootprintForSymbol);
 
-      // Insert after the timeframes dropdown container
+      // Insert divider and chart type control cleanly after the timeframes dropdown container
       if (dropdownContainer.parentNode) {
-        dropdownContainer.parentNode.insertBefore(chartTypeContainer, dropdownContainer.nextSibling);
+        dropdownContainer.parentNode.insertBefore(chartTypeDivider, dropdownContainer.nextSibling);
+        dropdownContainer.parentNode.insertBefore(chartTypeContainer, chartTypeDivider.nextSibling);
       } else {
+        corePeriodBar.appendChild(chartTypeDivider);
         corePeriodBar.appendChild(chartTypeContainer);
       }
 
@@ -7520,13 +10040,27 @@ export default function TickerPenProWidget({
         applyChartTypeToCore(chartTypeRef.current);
       }, 200);
 
-      // ────────────────────────────────────────────────────────────
+      // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
       // Inject Custom Indicators Search and Favorites Sub-panels
-      // ────────────────────────────────────────────────────────────
+      // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
       const allToolsBtns = Array.from(corePeriodBar.querySelectorAll('.tools')) as HTMLElement[];
       allToolsBtns.forEach((btn: any) => {
         btn.style.setProperty('display', 'none', 'important');
       });
+
+      const bindSimpleTopBtnHover = (btn: HTMLButtonElement) => {
+        btn.style.color = isLightChrome() ? '#131722' : '#d1d4dc';
+        btn.onmouseenter = () => {
+          const light = isLightChrome();
+          btn.style.backgroundColor = light ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)';
+          btn.style.color = light ? '#000000' : '#ffffff';
+        };
+        btn.onmouseleave = () => {
+          const light = isLightChrome();
+          btn.style.backgroundColor = 'transparent';
+          btn.style.color = light ? '#131722' : '#d1d4dc';
+        };
+      };
 
       // Inject top panel Settings gear button if not already created
       if (!corePeriodBar.querySelector('.custom-top-settings-btn')) {
@@ -7534,7 +10068,6 @@ export default function TickerPenProWidget({
         topSettingsBtn.className = 'item custom-top-settings-btn';
         topSettingsBtn.style.background = 'transparent';
         topSettingsBtn.style.border = 'none';
-        topSettingsBtn.style.color = '#d1d4dc';
         topSettingsBtn.style.cursor = 'pointer';
         topSettingsBtn.style.display = 'inline-flex';
         topSettingsBtn.style.alignItems = 'center';
@@ -7555,17 +10088,45 @@ export default function TickerPenProWidget({
         `;
         topSettingsBtn.onclick = (e) => {
           e.stopPropagation();
+          announcePanelOpen('chart-settings', 'modal');
           window.dispatchEvent(new CustomEvent('open-custom-settings'));
         };
-        topSettingsBtn.onmouseenter = () => {
-          topSettingsBtn.style.backgroundColor = 'rgba(255, 255, 255, 0.08)';
-          topSettingsBtn.style.color = '#ffffff';
-        };
-        topSettingsBtn.onmouseleave = () => {
-          topSettingsBtn.style.backgroundColor = 'transparent';
-          topSettingsBtn.style.color = '#d1d4dc';
-        };
+        bindSimpleTopBtnHover(topSettingsBtn);
         corePeriodBar.appendChild(topSettingsBtn);
+      }
+
+      // Inject custom Alerts Manager drawer toggle button if not already created
+      if (!corePeriodBar.querySelector('.custom-alerts-drawer-btn')) {
+        const alertsDrawerBtn = document.createElement('button');
+        alertsDrawerBtn.type = 'button';
+        alertsDrawerBtn.className = 'item custom-alerts-drawer-btn';
+        alertsDrawerBtn.style.position = 'relative';
+        alertsDrawerBtn.style.background = 'transparent';
+        alertsDrawerBtn.style.border = 'none';
+        alertsDrawerBtn.style.cursor = 'pointer';
+        alertsDrawerBtn.style.display = 'inline-flex';
+        alertsDrawerBtn.style.alignItems = 'center';
+        alertsDrawerBtn.style.justifyContent = 'center';
+        alertsDrawerBtn.style.padding = '4px';
+        alertsDrawerBtn.style.width = '34px';
+        alertsDrawerBtn.style.height = '34px';
+        alertsDrawerBtn.style.borderRadius = '6px';
+        alertsDrawerBtn.style.transition = 'all 0.15s';
+        alertsDrawerBtn.title = 'Alerts Manager';
+        alertsDrawerBtn.innerHTML = `
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none;">
+            <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path>
+            <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>
+          </svg>
+          <span class="custom-alerts-count-badge" style="display:none; position:absolute; top:2px; right:2px; min-width:14px; height:14px; padding:0 3px; border-radius:999px; background:#f59e0b; color:#131722; font-size:9.5px; font-weight:700; align-items:center; justify-content:center; pointer-events:none; line-height:1;">0</span>
+        `;
+        alertsDrawerBtn.onclick = (e) => {
+          e.stopPropagation();
+          window.dispatchEvent(new CustomEvent('toggle-alerts-drawer'));
+        };
+        bindSimpleTopBtnHover(alertsDrawerBtn);
+        corePeriodBar.appendChild(alertsDrawerBtn);
+        syncAlertToolbarButtons();
       }
 
       // Inject custom Screenshot button if not already created
@@ -7574,7 +10135,6 @@ export default function TickerPenProWidget({
         screenshotBtn.className = 'item custom-screenshot-btn';
         screenshotBtn.style.background = 'transparent';
         screenshotBtn.style.border = 'none';
-        screenshotBtn.style.color = '#d1d4dc';
         screenshotBtn.style.cursor = 'pointer';
         screenshotBtn.style.display = 'inline-flex';
         screenshotBtn.style.alignItems = 'center';
@@ -7593,20 +10153,12 @@ export default function TickerPenProWidget({
         `;
         screenshotBtn.onclick = (e) => {
           e.stopPropagation();
+          announcePanelOpen('screenshot', 'modal');
           window.dispatchEvent(new CustomEvent('trigger-custom-screenshot'));
         };
-        screenshotBtn.onmouseenter = () => {
-          screenshotBtn.style.backgroundColor = 'rgba(255, 255, 255, 0.08)';
-          screenshotBtn.style.color = '#ffffff';
-        };
-        screenshotBtn.onmouseleave = () => {
-          screenshotBtn.style.backgroundColor = 'transparent';
-          screenshotBtn.style.color = '#d1d4dc';
-        };
+        bindSimpleTopBtnHover(screenshotBtn);
         corePeriodBar.appendChild(screenshotBtn);
       }
-
-
 
       // Inject custom Fullscreen button if not already created
       if (!corePeriodBar.querySelector('.custom-fullscreen-btn')) {
@@ -7614,7 +10166,6 @@ export default function TickerPenProWidget({
         fullscreenBtn.className = 'item custom-fullscreen-btn';
         fullscreenBtn.style.background = 'transparent';
         fullscreenBtn.style.border = 'none';
-        fullscreenBtn.style.color = '#d1d4dc';
         fullscreenBtn.style.cursor = 'pointer';
         fullscreenBtn.style.display = 'inline-flex';
         fullscreenBtn.style.alignItems = 'center';
@@ -7627,7 +10178,7 @@ export default function TickerPenProWidget({
         fullscreenBtn.title = 'Toggle Fullscreen';
 
         const updateFSBtnIcon = () => {
-          const isFS = !!(document.fullscreenElement || (document as any).webkitFullscreenElement);
+          const isFS = !!getFullscreenElement();
           fullscreenBtn.innerHTML = isFS ? `
             <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none;">
               <path d="M4 14h6v6m10-10h-6V4m0 16v-6h6M3 10h6V4"/>
@@ -7642,28 +10193,15 @@ export default function TickerPenProWidget({
 
         fullscreenBtn.onclick = (e) => {
           e.stopPropagation();
-          if (allToolsBtns[4]) {
-            (allToolsBtns[4] as HTMLElement).click();
-          } else {
-            if (document.fullscreenElement) {
-              document.exitFullscreen();
-            } else {
-              containerRef.current?.requestFullscreen();
-            }
-          }
+          toggleElementFullscreen(resolveFullscreenTarget(container));
           setTimeout(updateFSBtnIcon, 100);
         };
-        fullscreenBtn.onmouseenter = () => {
-          fullscreenBtn.style.backgroundColor = 'rgba(255, 255, 255, 0.08)';
-          fullscreenBtn.style.color = '#ffffff';
-        };
-        fullscreenBtn.onmouseleave = () => {
-          fullscreenBtn.style.backgroundColor = 'transparent';
-          fullscreenBtn.style.color = '#d1d4dc';
-        };
+        bindSimpleTopBtnHover(fullscreenBtn);
 
         document.addEventListener('fullscreenchange', updateFSBtnIcon);
         document.addEventListener('webkitfullscreenchange', updateFSBtnIcon);
+        document.addEventListener('mozfullscreenchange', updateFSBtnIcon);
+        document.addEventListener('MSFullscreenChange', updateFSBtnIcon);
 
         corePeriodBar.appendChild(fullscreenBtn);
       }
@@ -7683,7 +10221,7 @@ export default function TickerPenProWidget({
         themeBtn.className = 'item custom-theme-btn';
         themeBtn.style.background = 'transparent';
         themeBtn.style.border = 'none';
-        themeBtn.style.color = '#d1d4dc';
+        themeBtn.style.color = isLightChrome() ? '#131722' : '#d1d4dc';
         themeBtn.style.cursor = 'pointer';
         themeBtn.style.display = 'inline-flex';
         themeBtn.style.alignItems = 'center';
@@ -7765,9 +10303,23 @@ export default function TickerPenProWidget({
           }
         ];
 
+        const resetThemeTriggerStyle = () => {
+          const light = isLightChrome();
+          themeContainer.classList.remove('menu-open');
+          themeBtn.classList.remove('custom-btn-active');
+          themeBtn.style.backgroundColor = 'transparent';
+          themeBtn.style.color = light ? '#131722' : '#d1d4dc';
+        };
+
         const rebuildThemeMenu = () => {
           themeMenu.innerHTML = '';
           const currentMode = getSavedChromeThemeMode();
+          const isLight = isLightChrome();
+          const defaultText = isLight ? '#131722' : '#d1d4dc';
+          const defaultIcon = isLight ? '#5d606b' : '#868993';
+          const hoverBg = isLight ? '#f0f3fa' : '#2a2e39';
+          const hoverText = isLight ? '#000000' : '#ffffff';
+          const activeBg = isLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)';
 
           THEME_OPTIONS.forEach((opt) => {
             const optItem = document.createElement('div');
@@ -7778,11 +10330,11 @@ export default function TickerPenProWidget({
             optItem.style.padding = '8px 12px';
             optItem.style.cursor = 'pointer';
             optItem.style.fontSize = '13px';
-            optItem.style.color = isSel ? '#2962ff' : '#d1d4dc';
+            optItem.style.color = isSel ? '#2962ff' : defaultText;
             optItem.style.borderRadius = '4px';
             optItem.style.margin = '2px 0';
             optItem.style.transition = 'background-color 0.15s, color 0.15s';
-            optItem.style.backgroundColor = isSel ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
+            optItem.style.backgroundColor = isSel ? activeBg : 'transparent';
 
             const ico = document.createElement('span');
             ico.style.display = 'inline-flex';
@@ -7790,7 +10342,7 @@ export default function TickerPenProWidget({
             ico.style.justifyContent = 'center';
             ico.style.width = '18px';
             ico.style.height = '18px';
-            ico.style.color = isSel ? '#2962ff' : '#868993';
+            ico.style.color = isSel ? '#2962ff' : defaultIcon;
             ico.innerHTML = opt.icon;
             optItem.appendChild(ico);
 
@@ -7808,15 +10360,16 @@ export default function TickerPenProWidget({
             }
 
             optItem.onmouseenter = () => {
-              optItem.style.backgroundColor = '#2a2e39';
-              optItem.style.color = '#ffffff';
-              ico.style.color = '#ffffff';
+              optItem.style.backgroundColor = hoverBg;
+              optItem.style.color = hoverText;
+              ico.style.color = hoverText;
             };
             optItem.onmouseleave = () => {
               const curSel = opt.key === getSavedChromeThemeMode();
-              optItem.style.backgroundColor = curSel ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
-              optItem.style.color = curSel ? '#2962ff' : '#d1d4dc';
-              ico.style.color = curSel ? '#2962ff' : '#868993';
+              const curLight = isLightChrome();
+              optItem.style.backgroundColor = curSel ? (curLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
+              optItem.style.color = curSel ? '#2962ff' : (curLight ? '#131722' : '#d1d4dc');
+              ico.style.color = curSel ? '#2962ff' : (curLight ? '#5d606b' : '#868993');
             };
 
             optItem.onclick = (ev) => {
@@ -7826,6 +10379,7 @@ export default function TickerPenProWidget({
               rebuildThemeMenu();
               themeMenu.classList.remove('show-menu');
               themeMenu.style.display = 'none';
+              resetThemeTriggerStyle();
             };
 
             themeMenu.appendChild(optItem);
@@ -7841,8 +10395,11 @@ export default function TickerPenProWidget({
           if (isOpen) {
             themeMenu.classList.remove('show-menu');
             themeMenu.style.display = 'none';
+            resetThemeTriggerStyle();
           } else {
+            announcePanelOpen('theme', 'menu');
             rebuildThemeMenu();
+            const isLight = isLightChrome();
             const rect = themeBtn.getBoundingClientRect();
             const parentRect = dropdownParent.getBoundingClientRect();
             const menuHeight = 140;
@@ -7861,62 +10418,81 @@ export default function TickerPenProWidget({
             themeMenu.style.left = `${leftPos}px`;
             themeMenu.style.display = 'block';
             themeMenu.classList.add('show-menu');
+            themeContainer.classList.add('menu-open');
+            themeBtn.classList.add('custom-btn-active');
+            themeBtn.style.color = '#2962ff';
+            themeBtn.style.backgroundColor = isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)';
           }
         };
 
         themeBtn.onclick = toggleThemeMenu;
         themeBtn.onmouseenter = () => {
-          const isLight = document.documentElement.getAttribute('data-chrome-theme') === 'light';
-          themeBtn.style.backgroundColor = isLight ? '#f0f3fa' : 'rgba(255, 255, 255, 0.08)';
-          themeBtn.style.color = isLight ? '#131722' : '#ffffff';
+          if (!themeMenu.classList.contains('show-menu')) {
+            const isLight = isLightChrome();
+            themeBtn.style.backgroundColor = isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)';
+            themeBtn.style.color = isLight ? '#000000' : '#ffffff';
+          }
         };
         themeBtn.onmouseleave = () => {
-          const isLight = document.documentElement.getAttribute('data-chrome-theme') === 'light';
-          themeBtn.style.backgroundColor = 'transparent';
-          themeBtn.style.color = isLight ? '#131722' : '#d1d4dc';
+          if (themeMenu.classList.contains('show-menu')) {
+            const isLight = isLightChrome();
+            themeBtn.style.backgroundColor = isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)';
+            themeBtn.style.color = '#2962ff';
+          } else {
+            resetThemeTriggerStyle();
+          }
         };
 
         const closeThemeMenu = () => {
           themeMenu.classList.remove('show-menu');
           themeMenu.style.display = 'none';
+          resetThemeTriggerStyle();
         };
+        const unsubThemeCoordinator = subscribeCloseOtherPanels('theme', 'menu', closeThemeMenu);
         document.addEventListener('click', closeThemeMenu);
 
-        window.addEventListener('chrome-theme-changed', () => {
+        const unsubThemeChange = subscribeChromeTheme(() => {
           updateThemeBtnIcon();
           rebuildThemeMenu();
+          if (themeMenu.classList.contains('show-menu')) {
+            themeBtn.style.color = '#2962ff';
+            themeBtn.style.backgroundColor = isLightChrome() ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)';
+          } else {
+            resetThemeTriggerStyle();
+          }
 
-          const dropdownMenus = document.querySelectorAll('.custom-layout-dropdown-menu');
-          dropdownMenus.forEach(dropdownMenu => {
-            const currentLay = dropdownMenu.getAttribute('data-current-layout') || '1';
-            const isLight = document.documentElement.getAttribute('data-chrome-theme') === 'light';
-            const defaultLineColor = isLight ? '#50535e' : '#434651';
-            const defaultCellBorder = isLight ? '#50535e' : '#868993';
-
-            const optionItems = dropdownMenu.querySelectorAll('[data-layout-key]');
-            optionItems.forEach(item => {
-              const optionItem = item as HTMLElement;
-              const layKey = optionItem.getAttribute('data-layout-key');
-              const isSelected = currentLay === layKey;
-              optionItem.classList.toggle('selected', isSelected);
-              optionItem.style.borderColor = isSelected ? '#2962ff' : defaultLineColor;
-              optionItem.style.backgroundColor = isSelected ? (isLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
-
-              const cells = optionItem.querySelectorAll('.layout-cell');
-              cells.forEach(cell => {
-                const cellElement = cell as HTMLElement;
-                cellElement.style.borderColor = isSelected ? '#2962ff' : defaultCellBorder;
-                cellElement.style.backgroundColor = isSelected ? '#2962ff' : 'transparent';
-              });
-            });
+          corePeriodBar.querySelectorAll<HTMLButtonElement>('.custom-top-settings-btn, .custom-alerts-drawer-btn, .custom-screenshot-btn, .custom-fullscreen-btn').forEach(b => {
+            b.style.backgroundColor = 'transparent';
+            b.style.color = isLightChrome() ? '#131722' : '#d1d4dc';
           });
+          syncAlertToolbarButtons();
         });
 
         themeContainer.appendChild(themeBtn);
         corePeriodBar.appendChild(themeContainer);
+
+        const prevThemeCleanup = el.__custom_dropdown_cleanup__;
+        el.__custom_dropdown_cleanup__ = () => {
+          if (prevThemeCleanup) {
+            try { prevThemeCleanup(); } catch (err) { }
+          }
+          unsubThemeCoordinator();
+          unsubThemeChange();
+          document.removeEventListener('click', closeThemeMenu);
+          if (themeMenu.parentNode) {
+            themeMenu.parentNode.removeChild(themeMenu);
+          }
+        };
       }
 
-      const defaultIndicatorsBtn = (allToolsBtns[0] || corePeriodBar.querySelector('.tools')) as HTMLElement;
+      // Anchor the replacement to our visible chart-type control on the top
+      // period bar, not the library's hidden tools menu (which belongs to the
+      // instrument/status strip in some layouts).
+      const defaultIndicatorsBtn = (
+        corePeriodBar.querySelector('.custom-charttype-dropdown-container') ||
+        allToolsBtns[0] ||
+        corePeriodBar.querySelector('.tools')
+      ) as HTMLElement;
       if (defaultIndicatorsBtn) {
 
         const AVAILABLE_INDICATORS = [
@@ -7928,14 +10504,36 @@ export default function TickerPenProWidget({
           { name: 'SAR', label: 'Parabolic SAR', type: 'main' },
           { name: 'BBI', label: 'Bull and Bear Index (BBI)', type: 'main' },
           { name: 'VOL OVERLAY', label: 'Volume Overlay', type: 'main' },
+          { name: 'VOL_DELTA_OVERLAY', label: 'Volume + Delta Overlay', type: 'main' },
           { name: 'WMA', label: 'Weighted Moving Average (WMA)', type: 'main' },
           { name: 'DEMA', label: 'Double Exponential Moving Average (DEMA)', type: 'main' },
           { name: 'TEMA', label: 'Triple Exponential Moving Average (TEMA)', type: 'main' },
           { name: 'KAMA', label: 'Kaufman Adaptive Moving Average (KAMA)', type: 'main' },
           { name: 'VWAP', label: 'Volume Weighted Average Price (VWAP)', type: 'main' },
+          { name: 'PIVOTS_STANDARD', label: 'Pivot Points Standard', type: 'main' },
+          { name: 'AUTO_FIB_RETRACEMENT', label: 'Auto Fib Retracement', type: 'main' },
+          { name: 'SUPPORT_RESISTANCE_CHANNELS', label: 'Support Resistance Channels', type: 'main' },
+          { name: 'HMA', label: 'Hull Moving Average (HMA)', type: 'main' },
+          { name: 'VWMA', label: 'Volume Weighted Moving Average (VWMA)', type: 'main' },
+          { name: 'SUPERTREND', label: 'Supertrend', type: 'main' },
+          { name: 'ICHIMOKU', label: 'Ichimoku Cloud', type: 'main' },
+          { name: 'DONCHIAN', label: 'Donchian Channels', type: 'main' },
+          { name: 'KELTNER', label: 'Keltner Channels', type: 'main' },
+          { name: 'ANCHORED_VWAP', label: 'Anchored VWAP', type: 'main' },
+          { name: 'ZIGZAG', label: 'Zig Zag', type: 'main' },
+          { name: 'VOLUME_PROFILE', label: 'Visible Range Volume Profile (VPVR)', type: 'main' },
+          { name: 'FVG_SMC', label: 'Fair Value Gaps & BOS (SMC)', type: 'main' },
 
           // Sub Pane Indicators
           { name: 'VOL', label: 'Volume (VOL)', type: 'sub' },
+          { name: 'CVD', label: 'Cumulative Volume Delta (CVD)', type: 'sub' },
+          { name: 'CMF', label: 'Chaikin Money Flow (CMF)', type: 'sub' },
+          { name: 'SQZMOM', label: 'Squeeze Momentum (TTM)', type: 'sub' },
+          { name: 'CHOP', label: 'Choppiness Index (CHOP)', type: 'sub' },
+          { name: 'TSI', label: 'True Strength Index (TSI)', type: 'sub' },
+          { name: 'UO', label: 'Ultimate Oscillator (UO)', type: 'sub' },
+          { name: 'BBW', label: 'Bollinger Bandwidth (BBW)', type: 'sub' },
+          { name: 'BBP', label: 'Bollinger %B (%B)', type: 'sub' },
           { name: 'MACD', label: 'MACD', type: 'sub' },
           { name: 'RSI', label: 'Relative Strength Index (RSI)', type: 'sub' },
           { name: 'KDJ', label: 'KDJ Index', type: 'sub' },
@@ -7943,7 +10541,7 @@ export default function TickerPenProWidget({
           { name: 'CCI', label: 'Commodity Channel Index (CCI)', type: 'sub' },
           { name: 'WR', label: 'Williams %R', type: 'sub' },
           { name: 'ROC', label: 'Rate of Change (ROC)', type: 'sub' },
-          { name: 'AVP', label: 'Average Price (AVP)', type: 'sub' },
+          { name: 'AVP', label: 'Average Price (AVP)', type: 'main' },
           { name: 'AO', label: 'Awesome Oscillator (AO)', type: 'sub' },
           { name: 'BIAS', label: 'Bias (BIAS)', type: 'sub' },
           { name: 'BRAR', label: 'BRAR', type: 'sub' },
@@ -7982,21 +10580,33 @@ export default function TickerPenProWidget({
           if (isMain) {
             coreChart.createIndicator({ name: name, paneId: 'candle_pane' }, true);
           } else {
-            const paneId = coreChart.createIndicator(name, false);
-            if (paneId) {
+            const createdId = coreChart.createIndicator(name, false);
+            if (createdId) {
               try {
-                paneHeightsRef.current[paneId] = 160;
-                coreChart.setPaneOptions({ id: paneId, height: 160, dragEnabled: true });
-                if (typeof coreChart.overrideYAxis === 'function') {
-                  const position = styles?.scalesPlacement === 'left' ? 'left' : 'right';
-                  coreChart.overrideYAxis({
-                    paneId: paneId,
-                    position: position
-                  });
+                const createdInd = typeof coreChart.getIndicators === 'function'
+                  ? coreChart.getIndicators({ id: createdId })?.[0]
+                  : null;
+                const actualPaneId = createdInd?.paneId || (typeof createdId === 'string' && createdId.startsWith('indicator_pane_') ? createdId : '');
+                if (actualPaneId) {
+                  paneHeightsRef.current[actualPaneId] = 160;
+                  coreChart.setPaneOptions({ id: actualPaneId, height: 160, dragEnabled: true });
+                  if (typeof coreChart.overrideYAxis === 'function') {
+                    const position = styles?.scalesPlacement === 'left' ? 'left' : 'right';
+                    coreChart.overrideYAxis({
+                      paneId: actualPaneId,
+                      position: position
+                    });
+                  }
                 }
               } catch (e) { }
             }
           }
+          emitIndicatorSync({
+            kind: 'add',
+            name,
+            isMain,
+            paneId: isMain ? 'candle_pane' : 'sub',
+          });
         };
 
         const indContainer = document.createElement('div');
@@ -8005,12 +10615,14 @@ export default function TickerPenProWidget({
         indContainer.style.display = 'inline-flex';
         indContainer.style.alignItems = 'center';
         indContainer.style.marginLeft = '4px';
+        indContainer.style.flexShrink = '0';
 
+        const initTextColor = isLightChrome() ? '#131722' : '#d1d4dc';
         const indMainBtn = document.createElement('button');
         indMainBtn.className = 'item custom-indicators-btn';
         indMainBtn.style.background = 'transparent';
         indMainBtn.style.border = 'none';
-        indMainBtn.style.color = '#d1d4dc';
+        indMainBtn.style.color = initTextColor;
         indMainBtn.style.cursor = 'pointer';
         indMainBtn.style.fontSize = '13px';
         indMainBtn.style.fontWeight = '500';
@@ -8034,16 +10646,17 @@ export default function TickerPenProWidget({
         `;
 
         const indArrowBtn = document.createElement('button');
+        indArrowBtn.type = 'button';
         indArrowBtn.className = 'item custom-indicators-arrow-btn';
         indArrowBtn.style.background = 'transparent';
         indArrowBtn.style.border = 'none';
-        indArrowBtn.style.color = '#d1d4dc';
+        indArrowBtn.style.color = initTextColor;
         indArrowBtn.style.cursor = 'pointer';
         indArrowBtn.style.display = 'inline-flex';
         indArrowBtn.style.alignItems = 'center';
         indArrowBtn.style.justifyContent = 'center';
-        indArrowBtn.style.padding = '4px';
-        indArrowBtn.style.width = '26px';
+        indArrowBtn.style.padding = '0 5px 0 2px';
+        indArrowBtn.style.width = '22px';
         indArrowBtn.style.height = '32px';
         indArrowBtn.style.borderTopRightRadius = '6px';
         indArrowBtn.style.borderBottomRightRadius = '6px';
@@ -8052,11 +10665,144 @@ export default function TickerPenProWidget({
         indArrowBtn.style.marginLeft = '0';
         indArrowBtn.style.transition = 'all 0.15s';
         indArrowBtn.title = 'Favorite Indicators';
-        indArrowBtn.innerHTML = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none;"><polyline points="6 9 12 15 18 9"/></svg>`;
+        indArrowBtn.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none;"><polyline points="6 9 12 15 18 9"/></svg>`;
+
+        const indDivider = document.createElement('div');
+        indDivider.className = 'custom-topbar-divider';
+        indDivider.style.width = '1px';
+        indDivider.style.height = '18px';
+        indDivider.style.backgroundColor = isLightChrome() ? '#e0e3eb' : 'rgba(255, 255, 255, 0.08)';
+        indDivider.style.margin = '0 6px';
+        indDivider.style.flexShrink = '0';
 
         indContainer.appendChild(indMainBtn);
         indContainer.appendChild(indArrowBtn);
-        defaultIndicatorsBtn.parentNode?.insertBefore(indContainer, defaultIndicatorsBtn.nextSibling);
+        if (defaultIndicatorsBtn.parentNode === corePeriodBar) {
+          corePeriodBar.insertBefore(indDivider, defaultIndicatorsBtn.nextSibling);
+          corePeriodBar.insertBefore(indContainer, indDivider.nextSibling);
+        } else {
+          corePeriodBar.appendChild(indDivider);
+          corePeriodBar.appendChild(indContainer);
+        }
+
+        // Inject Create Alert button right after Indicators
+        const alertContainer = document.createElement('div');
+        alertContainer.className = 'custom-alert-container';
+        alertContainer.style.position = 'relative';
+        alertContainer.style.display = 'inline-flex';
+        alertContainer.style.alignItems = 'center';
+
+        const alertDivider = document.createElement('div');
+        alertDivider.className = 'custom-topbar-divider';
+        alertDivider.style.width = '1px';
+        alertDivider.style.height = '18px';
+        alertDivider.style.backgroundColor = isLightChrome() ? '#e0e3eb' : 'rgba(255, 255, 255, 0.08)';
+        alertDivider.style.margin = '0 6px';
+        alertDivider.style.flexShrink = '0';
+
+        const createAlertBtn = document.createElement('button');
+        createAlertBtn.type = 'button';
+        createAlertBtn.className = 'item custom-alert-btn';
+        createAlertBtn.style.background = 'transparent';
+        createAlertBtn.style.border = 'none';
+        createAlertBtn.style.color = isLightChrome() ? '#131722' : '#d1d4dc';
+        createAlertBtn.style.cursor = 'pointer';
+        createAlertBtn.style.display = 'inline-flex';
+        createAlertBtn.style.alignItems = 'center';
+        createAlertBtn.style.justifyContent = 'center';
+        createAlertBtn.style.gap = '5px';
+        createAlertBtn.style.padding = '0 8px';
+        createAlertBtn.style.height = '32px';
+        createAlertBtn.style.borderRadius = '6px';
+        createAlertBtn.style.fontSize = '12px';
+        createAlertBtn.style.fontWeight = '500';
+        createAlertBtn.style.transition = 'all 0.15s';
+        createAlertBtn.title = 'Create Alert (Alt + A)';
+        createAlertBtn.innerHTML = `
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none; flex-shrink: 0;">
+            <circle cx="12" cy="13" r="8"></circle>
+            <path d="M12 9v4l2 2"></path>
+            <path d="M5 3 2 6"></path>
+            <path d="m22 6-3-3"></path>
+            <path d="M6.38 18.7 4 21"></path>
+            <path d="M17.64 18.67 20 21"></path>
+          </svg>
+          <span style="pointer-events: none;">Alert</span>
+        `;
+        createAlertBtn.onmouseenter = () => {
+          const isLight = isLightChrome();
+          createAlertBtn.style.backgroundColor = isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)';
+          createAlertBtn.style.color = isLight ? '#000000' : '#ffffff';
+        };
+        createAlertBtn.onmouseleave = () => {
+          const isLight = isLightChrome();
+          createAlertBtn.style.backgroundColor = 'transparent';
+          createAlertBtn.style.color = isLight ? '#131722' : '#d1d4dc';
+        };
+        createAlertBtn.onclick = (e) => {
+          e.stopPropagation();
+          window.dispatchEvent(new CustomEvent('open-create-alert'));
+        };
+
+        alertContainer.appendChild(alertDivider);
+        alertContainer.appendChild(createAlertBtn);
+
+        // Inject Replay button between Alert and Undo/Redo
+        const replayContainer = document.createElement('div');
+        replayContainer.className = 'custom-replay-container';
+        replayContainer.style.position = 'relative';
+        replayContainer.style.display = 'inline-flex';
+        replayContainer.style.alignItems = 'center';
+
+        const replayDivider = document.createElement('div');
+        replayDivider.className = 'custom-topbar-divider';
+        replayDivider.style.width = '1px';
+        replayDivider.style.height = '18px';
+        replayDivider.style.backgroundColor = isLightChrome() ? '#e0e3eb' : 'rgba(255, 255, 255, 0.08)';
+        replayDivider.style.margin = '0 6px';
+        replayDivider.style.flexShrink = '0';
+
+        const replayBtn = document.createElement('button');
+        replayBtn.type = 'button';
+        replayBtn.className = 'item custom-replay-btn';
+        replayBtn.style.background = 'transparent';
+        replayBtn.style.border = 'none';
+        replayBtn.style.color = isLightChrome() ? '#131722' : '#d1d4dc';
+        replayBtn.style.cursor = 'pointer';
+        replayBtn.style.display = 'inline-flex';
+        replayBtn.style.alignItems = 'center';
+        replayBtn.style.justifyContent = 'center';
+        replayBtn.style.gap = '5px';
+        replayBtn.style.padding = '0 8px';
+        replayBtn.style.height = '32px';
+        replayBtn.style.borderRadius = '6px';
+        replayBtn.style.fontSize = '12px';
+        replayBtn.style.fontWeight = '500';
+        replayBtn.style.transition = 'all 0.15s';
+        replayBtn.title = 'Bar Replay';
+        replayBtn.innerHTML = `
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none; flex-shrink: 0;">
+            <polyline points="11 17 6 12 11 7"></polyline>
+            <polyline points="18 17 13 12 18 7"></polyline>
+          </svg>
+          <span style="pointer-events: none;">Replay</span>
+        `;
+        replayBtn.onmouseenter = () => {
+          if (replayStatusRef.current !== 'idle') return;
+          const isLight = isLightChrome();
+          replayBtn.style.backgroundColor = isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)';
+          replayBtn.style.color = isLight ? '#000000' : '#ffffff';
+        };
+        replayBtn.onmouseleave = () => {
+          syncReplayToolbarButton();
+        };
+        replayBtn.onclick = (e) => {
+          e.stopPropagation();
+          replayActionRef.current.toggleFromToolbar();
+        };
+
+        replayContainer.appendChild(replayDivider);
+        replayContainer.appendChild(replayBtn);
 
         // Inject Undo/Redo buttons container
         const historyContainer = document.createElement('div');
@@ -8081,8 +10827,9 @@ export default function TickerPenProWidget({
         undoBtn.className = 'item custom-undo-btn';
         undoBtn.style.background = 'transparent';
         undoBtn.style.border = 'none';
-        undoBtn.style.color = '#d1d4dc';
-        undoBtn.style.opacity = '0.3'; // Faded by default
+        undoBtn.style.color = '#787b86';
+        undoBtn.style.opacity = '0.35'; // Faded by default
+        undoBtn.setAttribute('aria-disabled', 'true');
         undoBtn.style.cursor = 'default';
         undoBtn.style.display = 'inline-flex';
         undoBtn.style.alignItems = 'center';
@@ -8093,11 +10840,7 @@ export default function TickerPenProWidget({
         undoBtn.style.borderRadius = '6px';
         undoBtn.style.transition = 'all 0.15s';
         undoBtn.title = 'Undo (Ctrl+Z)';
-        undoBtn.innerHTML = `
-          <svg width="18" height="18" viewBox="0 0 13.208 10.354" fill="none" stroke="none" style="color: currentColor; pointer-events: none;">
-            <path fill="currentColor" d="M1.915,4.354L4.562,7L3.855,7.708L0,3.854L3.853,0l0.708,0.708L1.915,3.354h5.793c3.038,0,5.5,2.462,5.5,5.5v1.5h-1v-1.5c0-2.485-2.015-4.5-4.5-4.5H1.915z"/>
-          </svg>
-        `;
+        undoBtn.innerHTML = getSidebarIconSvgString('undoBtn', 15);
         undoBtn.onclick = (e) => {
           e.stopPropagation();
           window.dispatchEvent(new CustomEvent('trigger-undo'));
@@ -8109,8 +10852,9 @@ export default function TickerPenProWidget({
         redoBtn.className = 'item custom-redo-btn';
         redoBtn.style.background = 'transparent';
         redoBtn.style.border = 'none';
-        redoBtn.style.color = '#d1d4dc';
-        redoBtn.style.opacity = '0.3'; // Faded by default
+        redoBtn.style.color = '#787b86';
+        redoBtn.style.opacity = '0.35'; // Faded by default
+        redoBtn.setAttribute('aria-disabled', 'true');
         redoBtn.style.cursor = 'default';
         redoBtn.style.display = 'inline-flex';
         redoBtn.style.alignItems = 'center';
@@ -8121,23 +10865,23 @@ export default function TickerPenProWidget({
         redoBtn.style.borderRadius = '6px';
         redoBtn.style.transition = 'all 0.15s';
         redoBtn.title = 'Redo (Ctrl+Y)';
-        redoBtn.innerHTML = `
-          <svg width="18" height="18" viewBox="0 0 13.207 10.354" fill="none" stroke="none" style="color: currentColor; pointer-events: none;">
-            <path fill="currentColor" d="M11.293,4.354L8.646,7l0.707,0.708l3.854-3.854L9.353,0L8.646,0.708l2.647,2.646H5.5c-3.038,0-5.5,2.462-5.5,5.5v1.5h1v-1.5c0-2.485,2.015-4.5,4.5-4.5H11.293z"/>
-          </svg>
-        `;
+        redoBtn.innerHTML = getSidebarIconSvgString('redoBtn', 15);
         redoBtn.onclick = (e) => {
           e.stopPropagation();
           window.dispatchEvent(new CustomEvent('trigger-redo'));
         };
         historyContainer.appendChild(redoBtn);
 
-        // Insert historyContainer right after indContainer
-        indContainer.parentNode?.insertBefore(historyContainer, indContainer.nextSibling);
+        // Insert alertContainer, replayContainer, then historyContainer right after indContainer
+        indContainer.parentNode?.insertBefore(alertContainer, indContainer.nextSibling);
+        alertContainer.parentNode?.insertBefore(replayContainer, alertContainer.nextSibling);
+        replayContainer.parentNode?.insertBefore(historyContainer, replayContainer.nextSibling);
+        syncReplayToolbarButton();
+        syncAlertToolbarButtons();
 
         const indicatorsMenu = document.createElement('div');
         indicatorsMenu.className = 'custom-indicators-popover-menu';
-        indicatorsMenu.style.position = 'absolute';
+        indicatorsMenu.style.position = 'fixed';
         indicatorsMenu.style.backgroundColor = '#1e222d';
         indicatorsMenu.style.border = '1px solid #2a2e39';
         indicatorsMenu.style.borderRadius = '6px';
@@ -8169,11 +10913,11 @@ export default function TickerPenProWidget({
         allListContainer.style.flexDirection = 'column';
         indicatorsMenu.appendChild(allListContainer);
 
-        dropdownParent.appendChild(indicatorsMenu);
+        getPortalContainer(dropdownParent).appendChild(indicatorsMenu);
 
         const favMenu = document.createElement('div');
         favMenu.className = 'custom-fav-indicators-popover-menu';
-        favMenu.style.position = 'absolute';
+        favMenu.style.position = 'fixed';
         favMenu.style.backgroundColor = '#1e222d';
         favMenu.style.border = '1px solid #2a2e39';
         favMenu.style.borderRadius = '6px';
@@ -8201,11 +10945,18 @@ export default function TickerPenProWidget({
         favListContainer.style.flexDirection = 'column';
         favMenu.appendChild(favListContainer);
 
-        dropdownParent.appendChild(favMenu);
+        getPortalContainer(dropdownParent).appendChild(favMenu);
 
         const rebuildIndicatorsList = (searchValue = '') => {
           allListContainer.innerHTML = '';
           const searchLower = searchValue.toLowerCase();
+          const isLight = isLightChrome();
+          const defaultText = isLight ? '#131722' : '#d1d4dc';
+          const activeBg = isLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)';
+          const hoverBg = isLight ? '#f0f3fa' : '#2a2e39';
+          const hoverText = isLight ? '#000000' : '#ffffff';
+          const starOff = isLight ? '#b2b5be' : '#434651';
+          const starHover = isLight ? '#787b86' : '#868993';
 
           const filtered = AVAILABLE_INDICATORS.filter(ind =>
             ind.label.toLowerCase().includes(searchLower) || ind.name.toLowerCase().includes(searchLower)
@@ -8214,7 +10965,7 @@ export default function TickerPenProWidget({
           if (filtered.length === 0) {
             const noResult = document.createElement('div');
             noResult.style.padding = '8px 12px';
-            noResult.style.color = '#868993';
+            noResult.style.color = isLight ? '#787b86' : '#868993';
             noResult.style.fontSize = '13px';
             noResult.innerText = 'No indicators found';
             allListContainer.appendChild(noResult);
@@ -8234,8 +10985,8 @@ export default function TickerPenProWidget({
             optionItem.style.transition = 'background-color 0.15s, color 0.15s';
 
             const isAdded = activeIndicatorsRef.current.some(x => x.name === ind.name);
-            optionItem.style.color = isAdded ? '#2962ff' : '#d1d4dc';
-            optionItem.style.backgroundColor = isAdded ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
+            optionItem.style.color = isAdded ? '#2962ff' : defaultText;
+            optionItem.style.backgroundColor = isAdded ? activeBg : 'transparent';
 
             const labelSpan = document.createElement('span');
             labelSpan.innerText = ind.label;
@@ -8251,7 +11002,7 @@ export default function TickerPenProWidget({
             starBtn.style.transition = 'all 0.15s';
 
             const starFillColor = isStarred ? '#f5c518' : 'none';
-            const starStrokeColor = isStarred ? '#f5c518' : '#434651';
+            const starStrokeColor = isStarred ? '#f5c518' : starOff;
             starBtn.style.color = starStrokeColor;
             starBtn.innerHTML = `
               <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="${starFillColor}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-star">
@@ -8268,7 +11019,8 @@ export default function TickerPenProWidget({
             starBtn.onmouseleave = (e) => {
               e.stopPropagation();
               const currentStarred = starredIndicators.includes(ind.name);
-              starBtn.style.color = currentStarred ? '#f5c518' : '#434651';
+              const curLight = isLightChrome();
+              starBtn.style.color = currentStarred ? '#f5c518' : (curLight ? '#b2b5be' : '#434651');
               const svg = starBtn.querySelector('svg');
               if (svg) svg.setAttribute('fill', currentStarred ? '#f5c518' : 'none');
             };
@@ -8288,18 +11040,19 @@ export default function TickerPenProWidget({
             optionItem.appendChild(starBtn);
 
             optionItem.onmouseenter = () => {
-              optionItem.style.backgroundColor = '#2a2e39';
-              optionItem.style.color = '#ffffff';
+              optionItem.style.backgroundColor = hoverBg;
+              optionItem.style.color = hoverText;
               if (!starredIndicators.includes(ind.name)) {
-                starBtn.style.color = '#868993';
+                starBtn.style.color = starHover;
               }
             };
             optionItem.onmouseleave = () => {
               const currentAdded = activeIndicatorsRef.current.some(x => x.name === ind.name);
-              optionItem.style.backgroundColor = currentAdded ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
-              optionItem.style.color = currentAdded ? '#2962ff' : '#d1d4dc';
+              const curLight = isLightChrome();
+              optionItem.style.backgroundColor = currentAdded ? (curLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
+              optionItem.style.color = currentAdded ? '#2962ff' : (curLight ? '#131722' : '#d1d4dc');
               if (!starredIndicators.includes(ind.name)) {
-                starBtn.style.color = '#434651';
+                starBtn.style.color = curLight ? '#b2b5be' : '#434651';
               }
             };
 
@@ -8314,10 +11067,16 @@ export default function TickerPenProWidget({
 
         const rebuildFavIndicatorsList = () => {
           favListContainer.innerHTML = '';
+          const isLight = isLightChrome();
+          const defaultText = isLight ? '#131722' : '#d1d4dc';
+          const activeBg = isLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)';
+          const hoverBg = isLight ? '#f0f3fa' : '#2a2e39';
+          const hoverText = isLight ? '#000000' : '#ffffff';
+
           if (starredIndicators.length === 0) {
             const emptyMsg = document.createElement('div');
             emptyMsg.style.padding = '8px 12px';
-            emptyMsg.style.color = '#868993';
+            emptyMsg.style.color = isLight ? '#787b86' : '#868993';
             emptyMsg.style.fontSize = '13px';
             emptyMsg.innerText = 'No favorite indicators';
             favListContainer.appendChild(emptyMsg);
@@ -8340,8 +11099,8 @@ export default function TickerPenProWidget({
             optionItem.style.transition = 'background-color 0.15s, color 0.15s';
 
             const isAdded = activeIndicatorsRef.current.some(x => x.name === ind.name);
-            optionItem.style.color = isAdded ? '#2962ff' : '#d1d4dc';
-            optionItem.style.backgroundColor = isAdded ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
+            optionItem.style.color = isAdded ? '#2962ff' : defaultText;
+            optionItem.style.backgroundColor = isAdded ? activeBg : 'transparent';
 
             const labelSpan = document.createElement('span');
             labelSpan.innerText = ind.label;
@@ -8349,13 +11108,14 @@ export default function TickerPenProWidget({
             optionItem.appendChild(labelSpan);
 
             optionItem.onmouseenter = () => {
-              optionItem.style.backgroundColor = '#2a2e39';
-              optionItem.style.color = '#ffffff';
+              optionItem.style.backgroundColor = hoverBg;
+              optionItem.style.color = hoverText;
             };
             optionItem.onmouseleave = () => {
               const currentAdded = activeIndicatorsRef.current.some(x => x.name === ind.name);
-              optionItem.style.backgroundColor = currentAdded ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
-              optionItem.style.color = currentAdded ? '#2962ff' : '#d1d4dc';
+              const curLight = isLightChrome();
+              optionItem.style.backgroundColor = currentAdded ? (curLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
+              optionItem.style.color = currentAdded ? '#2962ff' : (curLight ? '#131722' : '#d1d4dc');
             };
 
             optionItem.onclick = () => {
@@ -8370,103 +11130,117 @@ export default function TickerPenProWidget({
           });
         };
 
+        const setIndicatorButtonIdle = (btn: HTMLButtonElement) => {
+          const isLight = isLightChrome();
+          btn.classList.remove('custom-btn-active');
+          btn.style.backgroundColor = 'transparent';
+          btn.style.color = isLight ? '#131722' : '#d1d4dc';
+        };
+
+        const setIndicatorButtonActive = (btn: HTMLButtonElement) => {
+          const isLight = isLightChrome();
+          btn.classList.add('custom-btn-active');
+          btn.style.backgroundColor = isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)';
+          btn.style.color = '#2962ff';
+        };
+
         indMainBtn.onmouseenter = () => {
-          const isOpen = indicatorsMenu.classList.contains('show-menu');
-          if (!isOpen) {
-            indMainBtn.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
-            indMainBtn.style.color = '#ffffff';
+          if (!indicatorsMenu.classList.contains('show-menu')) {
+            const isLight = isLightChrome();
+            indMainBtn.style.backgroundColor = isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.05)';
+            indMainBtn.style.color = isLight ? '#000000' : '#ffffff';
           }
         };
         indMainBtn.onmouseleave = () => {
-          const isOpen = indicatorsMenu.classList.contains('show-menu');
-          indMainBtn.style.backgroundColor = isOpen ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
-          indMainBtn.style.color = isOpen ? '#2962ff' : '#d1d4dc';
+          if (indicatorsMenu.classList.contains('show-menu')) {
+            setIndicatorButtonActive(indMainBtn);
+          } else {
+            setIndicatorButtonIdle(indMainBtn);
+          }
         };
 
         indMainBtn.onclick = (e) => {
           e.stopPropagation();
           const isOpen = indicatorsMenu.classList.contains('show-menu');
           favMenu.classList.remove('show-menu');
-          indArrowBtn.style.color = '#d1d4dc';
-          indArrowBtn.style.backgroundColor = 'transparent';
+          setIndicatorButtonIdle(indArrowBtn);
           indArrowBtn.classList.remove('active-arrow');
 
           if (isOpen) {
             indicatorsMenu.classList.remove('show-menu');
-            indMainBtn.style.color = '#d1d4dc';
-            indMainBtn.style.backgroundColor = 'transparent';
+            setIndicatorButtonIdle(indMainBtn);
           } else {
+            announcePanelOpen('indicators', 'menu');
+            ensureMountedInPortalHost(indicatorsMenu, dropdownParent);
             searchInput.value = '';
             rebuildIndicatorsList('');
             const rect = indMainBtn.getBoundingClientRect();
-            const parentRect = dropdownParent.getBoundingClientRect();
             const menuHeight = 350;
             const spaceBelow = window.innerHeight - rect.bottom;
             const spaceAbove = rect.top;
             if (spaceBelow < menuHeight && spaceAbove > spaceBelow) {
-              indicatorsMenu.style.top = `${rect.top - parentRect.top - menuHeight - 4}px`;
+              indicatorsMenu.style.top = `${Math.max(8, rect.top - menuHeight - 4)}px`;
             } else {
-              indicatorsMenu.style.top = `${rect.bottom - parentRect.top}px`;
+              indicatorsMenu.style.top = `${Math.min(window.innerHeight - 8, rect.bottom + 4)}px`;
             }
             const menuWidth = 240;
-            let leftPos = rect.left - parentRect.left;
+            let leftPos = rect.left;
             if (leftPos + menuWidth > window.innerWidth - 10) {
               leftPos = Math.max(10, window.innerWidth - menuWidth - 10);
             }
             indicatorsMenu.style.left = `${leftPos}px`;
             indicatorsMenu.classList.add('show-menu');
-            indMainBtn.style.color = '#2962ff';
-            indMainBtn.style.backgroundColor = 'rgba(41, 98, 255, 0.15)';
+            setIndicatorButtonActive(indMainBtn);
             setTimeout(() => searchInput.focus(), 50);
           }
         };
 
         indArrowBtn.onmouseenter = () => {
-          const isOpen = favMenu.classList.contains('show-menu');
-          if (!isOpen) {
-            indArrowBtn.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
-            indArrowBtn.style.color = '#ffffff';
+          if (!favMenu.classList.contains('show-menu')) {
+            const isLight = isLightChrome();
+            indArrowBtn.style.backgroundColor = isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.05)';
+            indArrowBtn.style.color = isLight ? '#000000' : '#ffffff';
           }
         };
         indArrowBtn.onmouseleave = () => {
-          const isOpen = favMenu.classList.contains('show-menu');
-          indArrowBtn.style.backgroundColor = isOpen ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
-          indArrowBtn.style.color = isOpen ? '#2962ff' : '#d1d4dc';
+          if (favMenu.classList.contains('show-menu')) {
+            setIndicatorButtonActive(indArrowBtn);
+          } else {
+            setIndicatorButtonIdle(indArrowBtn);
+          }
         };
 
         indArrowBtn.onclick = (e) => {
           e.stopPropagation();
           const isOpen = favMenu.classList.contains('show-menu');
           indicatorsMenu.classList.remove('show-menu');
-          indMainBtn.style.color = '#d1d4dc';
-          indMainBtn.style.backgroundColor = 'transparent';
+          setIndicatorButtonIdle(indMainBtn);
 
           if (isOpen) {
             favMenu.classList.remove('show-menu');
-            indArrowBtn.style.color = '#d1d4dc';
-            indArrowBtn.style.backgroundColor = 'transparent';
+            setIndicatorButtonIdle(indArrowBtn);
             indArrowBtn.classList.remove('active-arrow');
           } else {
+            announcePanelOpen('fav-indicators', 'menu');
+            ensureMountedInPortalHost(favMenu, dropdownParent);
             rebuildFavIndicatorsList();
             const rect = indArrowBtn.getBoundingClientRect();
-            const parentRect = dropdownParent.getBoundingClientRect();
             const menuHeight = 200;
             const spaceBelow = window.innerHeight - rect.bottom;
             const spaceAbove = rect.top;
             if (spaceBelow < menuHeight && spaceAbove > spaceBelow) {
-              favMenu.style.top = `${rect.top - parentRect.top - menuHeight - 4}px`;
+              favMenu.style.top = `${Math.max(8, rect.top - menuHeight - 4)}px`;
             } else {
-              favMenu.style.top = `${rect.bottom - parentRect.top}px`;
+              favMenu.style.top = `${Math.min(window.innerHeight - 8, rect.bottom + 4)}px`;
             }
             const menuWidth = 160;
-            let leftPos = rect.left - parentRect.left;
+            let leftPos = rect.left;
             if (leftPos + menuWidth > window.innerWidth - 10) {
               leftPos = Math.max(10, window.innerWidth - menuWidth - 10);
             }
             favMenu.style.left = `${leftPos}px`;
             favMenu.classList.add('show-menu');
-            indArrowBtn.style.color = '#2962ff';
-            indArrowBtn.style.backgroundColor = 'rgba(41, 98, 255, 0.15)';
+            setIndicatorButtonActive(indArrowBtn);
             indArrowBtn.classList.add('active-arrow');
           }
         };
@@ -8480,13 +11254,39 @@ export default function TickerPenProWidget({
 
         const closeAllIndicatorMenus = () => {
           indicatorsMenu.classList.remove('show-menu');
-          indMainBtn.style.color = '#d1d4dc';
-          indMainBtn.style.backgroundColor = 'transparent';
+          setIndicatorButtonIdle(indMainBtn);
           favMenu.classList.remove('show-menu');
-          indArrowBtn.style.color = '#d1d4dc';
-          indArrowBtn.style.backgroundColor = 'transparent';
+          setIndicatorButtonIdle(indArrowBtn);
           indArrowBtn.classList.remove('active-arrow');
         };
+        const unsubIndCoordinator = subscribeCloseOtherPanels('indicators', 'menu', () => {
+          indicatorsMenu.classList.remove('show-menu');
+          setIndicatorButtonIdle(indMainBtn);
+        });
+        const unsubFavIndCoordinator = subscribeCloseOtherPanels('fav-indicators', 'menu', () => {
+          favMenu.classList.remove('show-menu');
+          setIndicatorButtonIdle(indArrowBtn);
+          indArrowBtn.classList.remove('active-arrow');
+        });
+        const unsubIndTheme = subscribeChromeTheme(() => {
+          if (!indicatorsMenu.classList.contains('show-menu')) {
+            setIndicatorButtonIdle(indMainBtn);
+          } else {
+            setIndicatorButtonActive(indMainBtn);
+            rebuildIndicatorsList(searchInput.value);
+          }
+          if (!favMenu.classList.contains('show-menu')) {
+            setIndicatorButtonIdle(indArrowBtn);
+          } else {
+            setIndicatorButtonActive(indArrowBtn);
+            rebuildFavIndicatorsList();
+          }
+          const light = isLightChrome();
+          [undoBtn, redoBtn].forEach(btn => {
+            const disabled = btn.getAttribute('aria-disabled') === 'true';
+            btn.style.color = disabled ? (light ? '#5d606b' : '#787b86') : (light ? '#131722' : '#d1d4dc');
+          });
+        });
         document.addEventListener('click', closeAllIndicatorMenus);
 
         // Chain cleanup
@@ -8495,6 +11295,9 @@ export default function TickerPenProWidget({
           if (oldCleanup) {
             try { oldCleanup(); } catch (err) { }
           }
+          unsubIndCoordinator();
+          unsubFavIndCoordinator();
+          unsubIndTheme();
           document.removeEventListener('click', closeAllIndicatorMenus);
           if (indicatorsMenu.parentNode) {
             indicatorsMenu.parentNode.removeChild(indicatorsMenu);
@@ -8504,6 +11307,15 @@ export default function TickerPenProWidget({
           }
           if (indContainer.parentNode) {
             indContainer.parentNode.removeChild(indContainer);
+          }
+          if (indDivider.parentNode) {
+            indDivider.parentNode.removeChild(indDivider);
+          }
+          if (alertContainer.parentNode) {
+            alertContainer.parentNode.removeChild(alertContainer);
+          }
+          if (replayContainer.parentNode) {
+            replayContainer.parentNode.removeChild(replayContainer);
           }
         };
       }
@@ -8527,7 +11339,7 @@ export default function TickerPenProWidget({
         layoutMainBtn.className = 'item custom-layout-main-btn';
         layoutMainBtn.style.background = 'transparent';
         layoutMainBtn.style.border = 'none';
-        layoutMainBtn.style.color = '#d1d4dc';
+        layoutMainBtn.style.color = isLightChrome() ? '#131722' : '#d1d4dc';
         layoutMainBtn.style.cursor = 'pointer';
         layoutMainBtn.style.display = 'inline-flex';
         layoutMainBtn.style.alignItems = 'center';
@@ -8542,377 +11354,66 @@ export default function TickerPenProWidget({
 
         layoutContainer.appendChild(layoutMainBtn);
 
+        let isPickerOpen = false;
+        const resetLayoutTriggerStyle = () => {
+          const isLight = isLightChrome();
+          const text = isLight ? '#131722' : '#d1d4dc';
+          layoutContainer.classList.remove('menu-open');
+          layoutMainBtn.classList.remove('custom-btn-active');
+          layoutContainer.style.color = text;
+          layoutContainer.style.backgroundColor = 'transparent';
+          layoutMainBtn.style.color = text;
+          layoutMainBtn.style.backgroundColor = 'transparent';
+        };
+
+        const applyActiveLayoutTriggerStyle = () => {
+          const isLight = isLightChrome();
+          layoutContainer.classList.add('menu-open');
+          layoutMainBtn.classList.add('custom-btn-active');
+          layoutContainer.style.color = '#2962ff';
+          layoutContainer.style.backgroundColor = isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)';
+          layoutMainBtn.style.color = '#2962ff';
+          layoutMainBtn.style.backgroundColor = 'transparent';
+        };
+
         layoutMainBtn.onmouseenter = () => {
-          const isOpen = layoutDropdownMenu.classList.contains('show-menu');
-          if (!isOpen) {
-            layoutMainBtn.style.backgroundColor = 'rgba(255, 255, 255, 0.08)';
-            layoutMainBtn.style.color = '#ffffff';
+          if (!isPickerOpen) {
+            const isLight = isLightChrome();
+            layoutMainBtn.style.backgroundColor = isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)';
+            layoutMainBtn.style.color = isLight ? '#000000' : '#ffffff';
           }
         };
         layoutMainBtn.onmouseleave = () => {
-          const isOpen = layoutDropdownMenu.classList.contains('show-menu');
-          layoutMainBtn.style.backgroundColor = isOpen ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
-          layoutMainBtn.style.color = isOpen ? '#2962ff' : '#d1d4dc';
+          const isLight = isLightChrome();
+          layoutMainBtn.style.backgroundColor = isPickerOpen ? (isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
+          layoutMainBtn.style.color = isPickerOpen ? '#2962ff' : (isLight ? '#131722' : '#d1d4dc');
         };
 
-        // Create dropdown popover list (as a visual grid of layout change icons only)
-        const layoutDropdownMenu = document.createElement('div');
-        layoutDropdownMenu.className = 'custom-layout-dropdown-menu';
-        layoutDropdownMenu.setAttribute('data-current-layout', layout || '1');
-        layoutDropdownMenu.style.position = 'absolute';
-        layoutDropdownMenu.style.borderRadius = '6px';
-        layoutDropdownMenu.style.padding = '8px';
-        layoutDropdownMenu.style.zIndex = '9999999';
-        layoutDropdownMenu.style.gap = '8px';
-
-        // Layout options including 10 and 12 grid options
-        const layoutsList = [
-          { key: '1', rows: 1, cols: 1, text: '1 Chart' },
-          { key: '2v', rows: 1, cols: 2, text: '2 Columns' },
-          { key: '2h', rows: 2, cols: 1, text: '2 Rows' },
-          { key: '3v', rows: 1, cols: 3, text: '3 Columns' },
-          { key: '3h', rows: 3, cols: 1, text: '3 Rows' },
-          { key: '3g', rows: 2, cols: 2, special: '3g', text: '3 Mixed (Left Full)' },
-          { key: '3g2', rows: 2, cols: 2, special: '3g2', text: '3 Mixed (Top Full)' },
-          { key: '3g3', rows: 2, cols: 2, special: '3g3', text: '3 Mixed (Bottom Full)' },
-          { key: '3g4', rows: 2, cols: 2, special: '3g4', text: '3 Mixed (Right Full)' },
-          { key: '4', rows: 2, cols: 2, text: '4 Grid' },
-          { key: '5', rows: 2, cols: 6, special: '5', text: '5 Grid (2 Top, 3 Bottom)' },
-          { key: '6', rows: 2, cols: 3, text: '6 Grid' },
-          { key: '7', rows: 2, cols: 12, special: '7', text: '7 Grid (3 Top, 4 Bottom)' },
-          { key: '8', rows: 2, cols: 4, text: '8 Grid' },
-          { key: '9', rows: 3, cols: 3, text: '9 Grid' },
-          { key: '10', rows: 2, cols: 5, text: '10 Grid' },
-          { key: '12', rows: 3, cols: 4, text: '12 Grid' }
-        ];
-
-        layoutsList.forEach(lay => {
-          const optionItem = document.createElement('div');
-          optionItem.setAttribute('data-layout-key', lay.key);
-          optionItem.className = 'layout-option-item';
-          optionItem.style.width = '36px';
-          optionItem.style.height = '28px';
-          optionItem.style.borderRadius = '3px';
-          optionItem.style.cursor = 'pointer';
-          optionItem.style.boxSizing = 'border-box';
-          optionItem.style.display = 'grid';
-          optionItem.style.padding = '2px';
-          optionItem.style.gap = '2px';
-          optionItem.title = lay.text; // Native tooltip
-
-          // Draw layout dividers
-          if (lay.special === '3g' || lay.special === '3g2' || lay.special === '3g3' || lay.special === '3g4' || lay.special === '5' || lay.special === '7') {
-            optionItem.style.display = 'flex';
-            if (lay.special === '3g') {
-              optionItem.style.flexDirection = 'row';
-
-              const leftCell = document.createElement('div');
-              leftCell.className = 'layout-cell';
-              leftCell.style.flex = '1';
-              leftCell.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              leftCell.style.borderRadius = '1px';
-              leftCell.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              const rightCol = document.createElement('div');
-              rightCol.style.flex = '1';
-              rightCol.style.display = 'flex';
-              rightCol.style.flexDirection = 'column';
-              rightCol.style.gap = '2px';
-
-              const rightTop = document.createElement('div');
-              rightTop.className = 'layout-cell';
-              rightTop.style.flex = '1';
-              rightTop.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              rightTop.style.borderRadius = '1px';
-              rightTop.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              const rightBottom = document.createElement('div');
-              rightBottom.className = 'layout-cell';
-              rightBottom.style.flex = '1';
-              rightBottom.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              rightBottom.style.borderRadius = '1px';
-              rightBottom.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              rightCol.appendChild(rightTop);
-              rightCol.appendChild(rightBottom);
-              optionItem.appendChild(leftCell);
-              optionItem.appendChild(rightCol);
-            } else if (lay.special === '3g2') {
-              optionItem.style.flexDirection = 'column';
-
-              const topCell = document.createElement('div');
-              topCell.className = 'layout-cell';
-              topCell.style.flex = '1';
-              topCell.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              topCell.style.borderRadius = '1px';
-              topCell.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              const bottomRow = document.createElement('div');
-              bottomRow.style.flex = '1';
-              bottomRow.style.display = 'flex';
-              bottomRow.style.flexDirection = 'row';
-              bottomRow.style.gap = '2px';
-
-              const bottomLeft = document.createElement('div');
-              bottomLeft.className = 'layout-cell';
-              bottomLeft.style.flex = '1';
-              bottomLeft.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              bottomLeft.style.borderRadius = '1px';
-              bottomLeft.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              const bottomRight = document.createElement('div');
-              bottomRight.className = 'layout-cell';
-              bottomRight.style.flex = '1';
-              bottomRight.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              bottomRight.style.borderRadius = '1px';
-              bottomRight.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              bottomRow.appendChild(bottomLeft);
-              bottomRow.appendChild(bottomRight);
-              optionItem.appendChild(topCell);
-              optionItem.appendChild(bottomRow);
-            } else if (lay.special === '3g3') {
-              optionItem.style.flexDirection = 'column';
-
-              const topRow = document.createElement('div');
-              topRow.style.flex = '1';
-              topRow.style.display = 'flex';
-              topRow.style.flexDirection = 'row';
-              topRow.style.gap = '2px';
-
-              const topLeft = document.createElement('div');
-              topLeft.className = 'layout-cell';
-              topLeft.style.flex = '1';
-              topLeft.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              topLeft.style.borderRadius = '1px';
-              topLeft.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              const topRight = document.createElement('div');
-              topRight.className = 'layout-cell';
-              topRight.style.flex = '1';
-              topRight.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              topRight.style.borderRadius = '1px';
-              topRight.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              const bottomCell = document.createElement('div');
-              bottomCell.className = 'layout-cell';
-              bottomCell.style.flex = '1';
-              bottomCell.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              bottomCell.style.borderRadius = '1px';
-              bottomCell.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              topRow.appendChild(topLeft);
-              topRow.appendChild(topRight);
-              optionItem.appendChild(topRow);
-              optionItem.appendChild(bottomCell);
-            } else if (lay.special === '3g4') {
-              optionItem.style.flexDirection = 'row';
-
-              const leftCol = document.createElement('div');
-              leftCol.style.flex = '1';
-              leftCol.style.display = 'flex';
-              leftCol.style.flexDirection = 'column';
-              leftCol.style.gap = '2px';
-
-              const leftTop = document.createElement('div');
-              leftTop.className = 'layout-cell';
-              leftTop.style.flex = '1';
-              leftTop.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              leftTop.style.borderRadius = '1px';
-              leftTop.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              const leftBottom = document.createElement('div');
-              leftBottom.className = 'layout-cell';
-              leftBottom.style.flex = '1';
-              leftBottom.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              leftBottom.style.borderRadius = '1px';
-              leftBottom.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              const rightCell = document.createElement('div');
-              rightCell.className = 'layout-cell';
-              rightCell.style.flex = '1';
-              rightCell.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              rightCell.style.borderRadius = '1px';
-              rightCell.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-
-              leftCol.appendChild(leftTop);
-              leftCol.appendChild(leftBottom);
-              optionItem.appendChild(leftCol);
-              optionItem.appendChild(rightCell);
-            } else if (lay.special === '5') {
-              optionItem.style.flexDirection = 'column';
-
-              const topRow = document.createElement('div');
-              topRow.style.flex = '1';
-              topRow.style.display = 'flex';
-              topRow.style.flexDirection = 'row';
-              topRow.style.gap = '2px';
-
-              for (let i = 0; i < 2; i++) {
-                const cell = document.createElement('div');
-                cell.className = 'layout-cell';
-                cell.style.flex = '1';
-                cell.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-                cell.style.borderRadius = '1px';
-                cell.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-                topRow.appendChild(cell);
-              }
-
-              const bottomRow = document.createElement('div');
-              bottomRow.style.flex = '1';
-              bottomRow.style.display = 'flex';
-              bottomRow.style.flexDirection = 'row';
-              bottomRow.style.gap = '2px';
-
-              for (let i = 0; i < 3; i++) {
-                const cell = document.createElement('div');
-                cell.className = 'layout-cell';
-                cell.style.flex = '1';
-                cell.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-                cell.style.borderRadius = '1px';
-                cell.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-                bottomRow.appendChild(cell);
-              }
-
-              optionItem.appendChild(topRow);
-              optionItem.appendChild(bottomRow);
-            } else if (lay.special === '7') {
-              optionItem.style.flexDirection = 'column';
-
-              const topRow = document.createElement('div');
-              topRow.style.flex = '1';
-              topRow.style.display = 'flex';
-              topRow.style.flexDirection = 'row';
-              topRow.style.gap = '2px';
-
-              for (let i = 0; i < 3; i++) {
-                const cell = document.createElement('div');
-                cell.className = 'layout-cell';
-                cell.style.flex = '1';
-                cell.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-                cell.style.borderRadius = '1px';
-                cell.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-                topRow.appendChild(cell);
-              }
-
-              const bottomRow = document.createElement('div');
-              bottomRow.style.flex = '1';
-              bottomRow.style.display = 'flex';
-              bottomRow.style.flexDirection = 'row';
-              bottomRow.style.gap = '2px';
-
-              for (let i = 0; i < 4; i++) {
-                const cell = document.createElement('div');
-                cell.className = 'layout-cell';
-                cell.style.flex = '1';
-                cell.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-                cell.style.borderRadius = '1px';
-                cell.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-                bottomRow.appendChild(cell);
-              }
-
-              optionItem.appendChild(topRow);
-              optionItem.appendChild(bottomRow);
-            }
-          } else {
-            optionItem.style.gridTemplateColumns = `repeat(${lay.cols}, 1fr)`;
-            optionItem.style.gridTemplateRows = `repeat(${lay.rows}, 1fr)`;
-            const cellCount = lay.rows * lay.cols;
-            for (let i = 0; i < cellCount; i++) {
-              const cell = document.createElement('div');
-              cell.className = 'layout-cell';
-              cell.style.border = '1px solid ' + (layout === lay.key ? '#2962ff' : '#868993');
-              cell.style.borderRadius = '1px';
-              cell.style.backgroundColor = layout === lay.key ? '#2962ff' : 'transparent';
-              optionItem.appendChild(cell);
-            }
-          }
-
-          const isSelected = (layout || '1') === lay.key;
-          if (isSelected) optionItem.classList.add('selected');
-
-          // Hover effects
-          optionItem.onmouseenter = () => {
-            const currentLayout = layoutDropdownMenu.getAttribute('data-current-layout') || '1';
-            const isLight = document.documentElement.getAttribute('data-chrome-theme') === 'light';
-            optionItem.style.borderColor = '#2962ff';
-            optionItem.style.backgroundColor = isLight ? 'rgba(41, 98, 255, 0.08)' : 'rgba(41, 98, 255, 0.15)';
-            const cells = optionItem.querySelectorAll('.layout-cell');
-            cells.forEach(c => {
-              const cell = c as HTMLElement;
-              cell.style.borderColor = '#2962ff';
-              if (currentLayout !== lay.key) {
-                cell.style.backgroundColor = isLight ? 'rgba(41, 98, 255, 0.25)' : 'rgba(41, 98, 255, 0.4)';
-              }
-            });
-          };
-
-          optionItem.onmouseleave = () => {
-            const currentLayout = layoutDropdownMenu.getAttribute('data-current-layout') || '1';
-            const isSelected = currentLayout === lay.key;
-            const isLight = document.documentElement.getAttribute('data-chrome-theme') === 'light';
-            const defaultLineColor = isLight ? '#50535e' : '#434651';
-            const defaultCellBorder = isLight ? '#50535e' : '#868993';
-
-            optionItem.style.borderColor = isSelected ? '#2962ff' : defaultLineColor;
-            optionItem.style.backgroundColor = isSelected ? (isLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
-            const cells = optionItem.querySelectorAll('.layout-cell');
-            cells.forEach(c => {
-              const cell = c as HTMLElement;
-              cell.style.borderColor = isSelected ? '#2962ff' : defaultCellBorder;
-              cell.style.backgroundColor = isSelected ? '#2962ff' : 'transparent';
-            });
-          };
-
-          optionItem.onclick = (ev) => {
-            ev.stopPropagation();
-            onLayoutChange(lay.key);
-            layoutDropdownMenu.classList.remove('show-menu');
-            const isLight = document.documentElement.getAttribute('data-chrome-theme') === 'light';
-            layoutContainer.style.color = isLight ? '#131722' : '#d1d4dc';
-            layoutContainer.style.backgroundColor = 'transparent';
-          };
-
-          layoutDropdownMenu.appendChild(optionItem);
-        });
-
-        // Append layout menu inside dropdownParent (layout-container) to prevent clipping and stack order issues
-        dropdownParent.appendChild(layoutDropdownMenu);
-
-        const toggleLayoutMenu = (e: MouseEvent) => {
+        layoutMainBtn.onclick = (e: MouseEvent) => {
           e.stopPropagation();
-          const isOpen = layoutDropdownMenu.classList.contains('show-menu');
-          const isLight = document.documentElement.getAttribute('data-chrome-theme') === 'light';
-          if (isOpen) {
-            layoutDropdownMenu.classList.remove('show-menu');
-            layoutContainer.style.color = isLight ? '#131722' : '#d1d4dc';
-            layoutContainer.style.backgroundColor = 'transparent';
+          window.dispatchEvent(new CustomEvent('toggle-layout-picker', {
+            detail: { anchorEl: layoutMainBtn },
+          }));
+        };
+
+        const handleLayoutPickerVisibility = (ev: Event) => {
+          const open = Boolean((ev as CustomEvent<{ open?: boolean }>).detail?.open);
+          isPickerOpen = open;
+          if (open) {
+            applyActiveLayoutTriggerStyle();
           } else {
-            const rect = layoutContainer.getBoundingClientRect();
-            const parentRect = dropdownParent.getBoundingClientRect();
-            layoutDropdownMenu.classList.add('show-menu');
-
-            // Prevent popover from going off-screen by calculating width and right-aligning
-            const menuWidth = layoutDropdownMenu.offsetWidth || 190;
-            let leftPos = (rect.right - parentRect.left) - menuWidth;
-            const maxLeft = (parentRect.width || window.innerWidth) - menuWidth - 10;
-            if (leftPos > maxLeft) leftPos = maxLeft;
-            if (leftPos < 8) leftPos = Math.max(8, rect.left - parentRect.left);
-
-            layoutDropdownMenu.style.top = `${rect.bottom - parentRect.top + 4}px`;
-            layoutDropdownMenu.style.left = `${leftPos}px`;
-            layoutContainer.style.color = '#2962ff';
-            layoutContainer.style.backgroundColor = isLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)';
+            resetLayoutTriggerStyle();
           }
         };
-        layoutMainBtn.onclick = toggleLayoutMenu;
+        window.addEventListener('layout-picker-visibility', handleLayoutPickerVisibility);
 
-        const closeLayoutDropdown = () => {
-          layoutDropdownMenu.classList.remove('show-menu');
-          layoutContainer.style.color = '#d1d4dc';
-          layoutContainer.style.backgroundColor = 'transparent';
-        };
-        document.addEventListener('click', closeLayoutDropdown);
+        const unsubLayoutTheme = subscribeChromeTheme(() => {
+          if (isPickerOpen) {
+            applyActiveLayoutTriggerStyle();
+          } else {
+            resetLayoutTriggerStyle();
+          }
+        });
         layoutContainer.style.marginLeft = '0px';
         layoutContainer.style.marginRight = '0px';
 
@@ -8924,11 +11425,9 @@ export default function TickerPenProWidget({
           if (oldCleanup) {
             try { oldCleanup(); } catch (err) { }
           }
-          document.removeEventListener('click', closeLayoutDropdown);
+          unsubLayoutTheme();
+          window.removeEventListener('layout-picker-visibility', handleLayoutPickerVisibility);
 
-          if (layoutDropdownMenu.parentNode) {
-            layoutDropdownMenu.parentNode.removeChild(layoutDropdownMenu);
-          }
           if (layoutContainer.parentNode) {
             layoutContainer.parentNode.removeChild(layoutContainer);
           }
@@ -8945,7 +11444,7 @@ export default function TickerPenProWidget({
       layersContainer.style.alignItems = 'center';
       layersContainer.style.borderRadius = '6px';
       layersContainer.style.transition = 'all 0.15s';
-      layersContainer.style.color = '#d1d4dc';
+      layersContainer.style.color = isLightChrome() ? '#131722' : '#d1d4dc';
       layersContainer.style.backgroundColor = 'transparent';
       layersContainer.style.marginLeft = 'auto'; // push right-side cluster
 
@@ -8953,7 +11452,7 @@ export default function TickerPenProWidget({
       layersMainBtn.className = 'item custom-layers-main-btn';
       layersMainBtn.style.background = 'transparent';
       layersMainBtn.style.border = 'none';
-      layersMainBtn.style.color = '#d1d4dc';
+      layersMainBtn.style.color = isLightChrome() ? '#131722' : '#d1d4dc';
       layersMainBtn.style.cursor = 'pointer';
       layersMainBtn.style.display = 'inline-flex';
       layersMainBtn.style.alignItems = 'center';
@@ -8977,14 +11476,16 @@ export default function TickerPenProWidget({
       layersMainBtn.onmouseenter = () => {
         const isOpen = layersDropdownMenu.classList.contains('show-menu');
         if (!isOpen) {
-          layersMainBtn.style.backgroundColor = 'rgba(255, 255, 255, 0.08)';
-          layersMainBtn.style.color = '#ffffff';
+          const isLight = isLightChrome();
+          layersMainBtn.style.backgroundColor = isLight ? '#ebedf2' : 'rgba(255, 255, 255, 0.08)';
+          layersMainBtn.style.color = isLight ? '#000000' : '#ffffff';
         }
       };
       layersMainBtn.onmouseleave = () => {
         const isOpen = layersDropdownMenu.classList.contains('show-menu');
-        layersMainBtn.style.backgroundColor = isOpen ? 'rgba(41, 98, 255, 0.15)' : 'transparent';
-        layersMainBtn.style.color = isOpen ? '#2962ff' : '#d1d4dc';
+        const isLight = isLightChrome();
+        layersMainBtn.style.backgroundColor = isOpen ? (isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
+        layersMainBtn.style.color = isOpen ? '#2962ff' : (isLight ? '#131722' : '#d1d4dc');
       };
 
       const layersDropdownMenu = document.createElement('div');
@@ -9035,7 +11536,15 @@ export default function TickerPenProWidget({
           'info-line': 'Info Line',
           'trend-angle': 'Trend Angle',
           'polyline': 'Polyline',
-          'path': 'Path'
+          'path': 'Path',
+          'xabcd-pattern': 'XABCD Pattern',
+          'cypher-pattern': 'Cypher Pattern',
+          'abcd-pattern': 'ABCD Pattern',
+          'triangle-pattern': 'Triangle Pattern',
+          'three-drives-pattern': 'Three Drives Pattern',
+          'head-and-shoulders': 'Head and Shoulders',
+          'sector': 'Sector',
+          'projection': 'Sector'
         };
         const base = map[name] || name.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
         return `${base} #${index + 1}`;
@@ -9174,12 +11683,12 @@ export default function TickerPenProWidget({
       titleBox.style.alignItems = 'center';
       titleBox.style.gap = '10px';
       titleBox.innerHTML = `
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2979ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <svg class="custom-layers-title-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2979ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polygon points="12 2 2 7 12 12 22 7 12 2"/>
           <polyline points="2 17 12 22 22 17"/>
           <polyline points="2 12 12 17 22 12"/>
         </svg>
-        <span style="font-size: 14px; font-weight: 600; color: #ffffff;">Layers & Objects</span>
+        <span style="font-size: 14px; font-weight: 600; color: inherit;">Layers & Objects</span>
       `;
       const countBadge = document.createElement('span');
       countBadge.className = 'custom-layers-count-badge';
@@ -9261,6 +11770,7 @@ export default function TickerPenProWidget({
         const allOverlays = (chart && typeof chart.getOverlays === 'function') ? (chart.getOverlays() || []) : [];
         const userOverlays = allOverlays.filter((o: any) => o.id && o.name !== 'future-time-scale');
         const signature = userOverlays.map((o: any) => `${o.id}::${o.zLevel || 0}::${!!o.lock}::${o.visible !== false}::${o.name}`).join('||');
+        const lightTheme = isLightChrome();
 
         countBadge.textContent = String(userOverlays.length);
 
@@ -9268,12 +11778,12 @@ export default function TickerPenProWidget({
           headerActions.style.display = 'none';
           listContainer.innerHTML = `
             <div style="padding: 28px 16px; text-align: center; color: #787b86; display: flex; flex-direction: column; align-items: center; gap: 8px;">
-              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#434651" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="${lightTheme ? '#b2b5be' : '#434651'}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
                 <polygon points="12 2 2 7 12 12 22 7 12 2"/>
                 <polyline points="2 17 12 22 22 17"/>
                 <polyline points="2 12 12 17 22 12"/>
               </svg>
-              <div style="font-size: 13px; font-weight: 500; color: #d1d4dc;">No Drawings on Chart</div>
+              <div style="font-size: 13px; font-weight: 500; color: ${lightTheme ? '#131722' : '#d1d4dc'};">No Drawings on Chart</div>
               <div style="font-size: 11px; color: #787b86;">Use drawing tools on the left toolbar to add layers.</div>
             </div>
           `;
@@ -9613,9 +12123,11 @@ export default function TickerPenProWidget({
           const itemEyeBtn = itemRow.querySelector('.custom-layer-eye-btn') as HTMLButtonElement;
           if (itemEyeBtn) {
             const expectedVisTitle = isVisible ? 'Hide' : 'Show';
+            const mutedColor = isLightChrome() ? '#5d606b' : '#787b86';
+            itemEyeBtn.setAttribute('data-hidden', String(!isVisible));
+            itemEyeBtn.style.color = isVisible ? mutedColor : '#f23645';
             if (itemEyeBtn.title !== expectedVisTitle) {
               itemEyeBtn.title = expectedVisTitle;
-              itemEyeBtn.style.color = isVisible ? '#787b86' : '#f23645';
               itemEyeBtn.innerHTML = isVisible ? `
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/>
@@ -9644,9 +12156,11 @@ export default function TickerPenProWidget({
           const itemLockBtn = itemRow.querySelector('.custom-layer-lock-btn') as HTMLButtonElement;
           if (itemLockBtn) {
             const expectedLockTitle = isLocked ? 'Unlock' : 'Lock';
+            const mutedColor = isLightChrome() ? '#5d606b' : '#787b86';
+            itemLockBtn.setAttribute('data-locked', String(isLocked));
+            itemLockBtn.style.color = isLocked ? '#f59e0b' : mutedColor;
             if (itemLockBtn.title !== expectedLockTitle) {
               itemLockBtn.title = expectedLockTitle;
-              itemLockBtn.style.color = isLocked ? '#f59e0b' : '#787b86';
               itemLockBtn.innerHTML = getSidebarIconSvgString(isLocked ? 'lockBtn' : 'unlockBtn', 15);
             }
             itemLockBtn.onclick = (e) => {
@@ -9675,16 +12189,28 @@ export default function TickerPenProWidget({
         lastRenderedSignature = signature;
       };
 
+      const resetLayersTriggerStyle = () => {
+        const isLight = isLightChrome();
+        const text = isLight ? '#131722' : '#d1d4dc';
+        layersContainer.classList.remove('menu-open');
+        layersMainBtn.classList.remove('custom-btn-active');
+        layersContainer.style.color = text;
+        layersContainer.style.backgroundColor = 'transparent';
+        layersMainBtn.style.color = text;
+        layersMainBtn.style.backgroundColor = 'transparent';
+      };
+
       const toggleLayersMenu = (e: MouseEvent) => {
         e.stopPropagation();
         const isOpen = layersDropdownMenu.classList.contains('show-menu');
         if (isOpen) {
           layersDropdownMenu.classList.remove('show-menu');
-          layersContainer.style.color = '#d1d4dc';
-          layersContainer.style.backgroundColor = 'transparent';
+          resetLayersTriggerStyle();
           stopLayerLiveUpdates();
         } else {
+          announcePanelOpen('layers', 'menu');
           rebuildLayersMenu(true);
+          const isLight = isLightChrome();
           const rect = layersContainer.getBoundingClientRect();
           const parentRect = dropdownParent.getBoundingClientRect();
           const spaceBelow = window.innerHeight - rect.bottom;
@@ -9701,8 +12227,12 @@ export default function TickerPenProWidget({
           }
           layersDropdownMenu.style.left = `${leftPos}px`;
           layersDropdownMenu.classList.add('show-menu');
+          layersContainer.classList.add('menu-open');
+          layersMainBtn.classList.add('custom-btn-active');
           layersContainer.style.color = '#2962ff';
-          layersContainer.style.backgroundColor = 'rgba(41, 98, 255, 0.15)';
+          layersContainer.style.backgroundColor = isLight ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)';
+          layersMainBtn.style.color = '#2962ff';
+          layersMainBtn.style.backgroundColor = 'transparent';
           startLayerLiveUpdates();
         }
       };
@@ -9710,10 +12240,11 @@ export default function TickerPenProWidget({
 
       const closeLayersDropdown = () => {
         layersDropdownMenu.classList.remove('show-menu');
-        layersContainer.style.color = '#d1d4dc';
-        layersContainer.style.backgroundColor = 'transparent';
+        resetLayersTriggerStyle();
         stopLayerLiveUpdates();
       };
+      const unsubLayersCoordinator = subscribeCloseOtherPanels('layers', 'menu', closeLayersDropdown);
+      window.addEventListener('close-layer-panel', closeLayersDropdown);
       document.addEventListener('click', closeLayersDropdown);
 
       // Real-time live update listeners for layer panel
@@ -9761,6 +12292,7 @@ export default function TickerPenProWidget({
 
       // Re-append right-side buttons in exact order: Layers -> Layout -> Screenshot -> Debug Log -> Fullscreen -> Settings -> Theme Change (far right corner)
       const layoutSelectorContainer = corePeriodBar.querySelector('.custom-layout-dropdown-container') as HTMLElement;
+      const alertsDrawerBtn = corePeriodBar.querySelector('.custom-alerts-drawer-btn') as HTMLElement;
       const screenshotBtn = corePeriodBar.querySelector('.custom-screenshot-btn') as HTMLElement;
       const debugLogBtn = corePeriodBar.querySelector('.custom-debug-log-btn') as HTMLElement;
       const fullscreenBtn = corePeriodBar.querySelector('.custom-fullscreen-btn') as HTMLElement;
@@ -9773,6 +12305,11 @@ export default function TickerPenProWidget({
         layoutSelectorContainer.style.marginLeft = '0px';
         layoutSelectorContainer.style.marginRight = '0px';
         corePeriodBar.appendChild(layoutSelectorContainer);
+      }
+      if (alertsDrawerBtn) {
+        alertsDrawerBtn.style.marginLeft = '0px';
+        alertsDrawerBtn.style.marginRight = '0px';
+        corePeriodBar.appendChild(alertsDrawerBtn);
       }
       if (screenshotBtn) {
         screenshotBtn.style.marginLeft = '0px';
@@ -9800,21 +12337,6 @@ export default function TickerPenProWidget({
         corePeriodBar.appendChild(themeContainer);
       }
 
-      // Chain cleanup for layers dropdown
-      const prevCleanup = el.__custom_dropdown_cleanup__;
-      el.__custom_dropdown_cleanup__ = () => {
-        if (prevCleanup) {
-          try { prevCleanup(); } catch (err) { }
-        }
-        document.removeEventListener('click', closeLayersDropdown);
-        if (layersDropdownMenu.parentNode) {
-          layersDropdownMenu.parentNode.removeChild(layersDropdownMenu);
-        }
-        if (layersContainer.parentNode) {
-          layersContainer.parentNode.removeChild(layersContainer);
-        }
-      };
-
       // Dynamically inject custom settings gear icon at bottom-right corner intersection of axes
       const settingsIcon = document.createElement('div');
       settingsIcon.className = 'custom-chart-settings-icon';
@@ -9832,7 +12354,7 @@ export default function TickerPenProWidget({
       settingsIcon.style.alignItems = 'center';
       settingsIcon.style.justifyContent = 'center';
       settingsIcon.style.cursor = 'pointer';
-      settingsIcon.style.color = '#868993';
+      settingsIcon.style.color = isLightChrome() ? '#5d606b' : '#868993';
       settingsIcon.style.transition = 'color 0.2s';
 
       // No border lines around the settings gear container (completely borderless and transparent)
@@ -9848,23 +12370,63 @@ export default function TickerPenProWidget({
       `;
 
       settingsIcon.onmouseenter = () => {
-        settingsIcon.style.color = '#ffffff';
+        settingsIcon.style.color = isLightChrome() ? '#131722' : '#ffffff';
       };
       settingsIcon.onmouseleave = () => {
-        settingsIcon.style.color = '#868993';
+        settingsIcon.style.color = isLightChrome() ? '#5d606b' : '#868993';
       };
 
       settingsIcon.onclick = (e) => {
         e.stopPropagation();
+        announcePanelOpen('chart-settings', 'modal');
         window.dispatchEvent(new CustomEvent('open-custom-settings'));
+      };
+
+      const unsubSettingsTheme = subscribeChromeTheme(() => {
+        settingsIcon.style.color = isLightChrome() ? '#5d606b' : '#868993';
+        if (layersDropdownMenu.classList.contains('show-menu')) {
+          layersContainer.style.color = '#2962ff';
+          layersContainer.style.backgroundColor = isLightChrome() ? 'rgba(41, 98, 255, 0.14)' : 'rgba(41, 98, 255, 0.15)';
+          layersMainBtn.style.color = '#2962ff';
+          rebuildLayersMenu(true);
+        } else {
+          resetLayersTriggerStyle();
+        }
+      });
+
+      // Chain cleanup for layers dropdown
+      const prevCleanup = el.__custom_dropdown_cleanup__;
+      el.__custom_dropdown_cleanup__ = () => {
+        if (prevCleanup) {
+          try { prevCleanup(); } catch (err) { }
+        }
+        unsubLayersCoordinator();
+        unsubSettingsTheme();
+        stopLayerLiveUpdates();
+        document.removeEventListener('click', closeLayersDropdown);
+        window.removeEventListener('close-layer-panel', closeLayersDropdown);
+        if (layersDropdownMenu.parentNode) {
+          layersDropdownMenu.parentNode.removeChild(layersDropdownMenu);
+        }
+        if (layersContainer.parentNode) {
+          layersContainer.parentNode.removeChild(layersContainer);
+        }
       };
 
       container.appendChild(settingsIcon);
 
-      // Cleanup function callback inside containerRef closure
+      // Chain final cleanup function onto el.__custom_dropdown_cleanup__
+      const prevFinalCleanup = el.__custom_dropdown_cleanup__;
       el.__custom_dropdown_cleanup__ = () => {
+        if (prevFinalCleanup) {
+          try { prevFinalCleanup(); } catch (err) { }
+        }
         document.removeEventListener('click', closeDropdown);
         document.removeEventListener('click', closeChartTypeMenu);
+        window.removeEventListener('chart-type-changed', handleExternalChartTypeChange);
+        window.removeEventListener('refresh-volume-footprint-data', refreshFootprintForSymbol);
+        if (footprintRefreshTimer) clearTimeout(footprintRefreshTimer);
+        stopFootprintTradeStream();
         if (dropdownMenu.parentNode) {
           dropdownMenu.parentNode.removeChild(dropdownMenu);
         }
@@ -9874,6 +12436,9 @@ export default function TickerPenProWidget({
         if (chartTypeContainer.parentNode) {
           chartTypeContainer.parentNode.removeChild(chartTypeContainer);
         }
+        if (chartTypeDivider.parentNode) {
+          chartTypeDivider.parentNode.removeChild(chartTypeDivider);
+        }
         if (settingsIcon.parentNode) {
           settingsIcon.parentNode.removeChild(settingsIcon);
         }
@@ -9881,12 +12446,12 @@ export default function TickerPenProWidget({
     }
 
     // Set up ResizeObserver to resize chart dynamically on container size changes (e.g. sidebar collapse/expand)
-    // NOTE: No global window resize dispatch — each chart handles its own resize locally
+    // NOTE: No global window resize dispatch â€” each chart handles its own resize locally
     // to prevent cross-chart resize cascades in multi-layout mode.
     // Debounced to avoid rapid-fire during layout animations.
     let resizeDebounce: ReturnType<typeof setTimeout> | null = null;
     const observer = new ResizeObserver(() => {
-      // Save current barSpace before resize — preserve zoom level
+      // Save current barSpace before resize â€” preserve zoom level
       const core = coreChartRef.current;
       let savedBarSpace: number | null = null;
       if (core) {
@@ -9948,7 +12513,7 @@ export default function TickerPenProWidget({
 
     return () => {
       window.removeEventListener('wheel', handleWheelZoom, true);
-      if (zoomRafId !== null) cancelAnimationFrame(zoomRafId);
+      cancelWheelZoom();
       if (navZoomRafRef.current !== null) cancelAnimationFrame(navZoomRafRef.current);
       clearInterval(dataInterval);
       if (coreChartRef.current) {
@@ -9991,11 +12556,16 @@ export default function TickerPenProWidget({
         container.innerHTML = '';
         delete el.__ticker_pen_pro_initialized__;
       }
+      if (periodBar && periodBar.parentNode && periodBar.parentNode !== container) {
+        try {
+          periodBar.parentNode.removeChild(periodBar);
+        } catch (e) { }
+      }
       chartInstanceRef.current = null;
     };
   }, [starredPeriods]);
 
-  // ─── Drawing Persistence: Save/Load overlays per symbol via IndexedDB ───
+  // â”€â”€â”€ Drawing Persistence: Save/Load overlays per symbol via IndexedDB â”€â”€â”€
   const drawingSaveTimerRef = useRef<any>(null);
   const lastSavedSymbolRef = useRef<string>(symbol);
   const drawingsLoadedForSymbolRef = useRef<string>('');
@@ -10030,42 +12600,54 @@ export default function TickerPenProWidget({
       const chart = getCoreChart();
       if (!chart || typeof chart.getOverlays !== 'function') return;
       const saved = await getDrawingsFromIndexedDB(sym);
-      if (!saved || saved.length === 0) return;
+      if (!saved || saved.length === 0) {
+        resetHistoryBaseline(chart);
+        return;
+      }
 
       const dataList = typeof chart.getDataList === 'function' ? chart.getDataList() : [];
       const existingOverlays = chart.getOverlays() || [];
       const existingIds = new Set(existingOverlays.map((o: any) => o.id));
 
-      for (const drawing of saved) {
-        try {
-          if (drawing.id && existingIds.has(drawing.id)) continue;
+      suppressHistorySaveUntilRef.current = Date.now() + 250;
+      (chart as any).__is_restoring_history__ = true;
+      try {
+        for (const drawing of saved) {
+          try {
+            if (drawing.id && existingIds.has(drawing.id)) continue;
 
-          // Remap dataIndex from timestamp using current data
-          const remappedPoints = (drawing.points || []).map((p: any) => {
-            const newIdx = dataList.length > 0 && p.timestamp > 0
-              ? timestampToDataIndex(p.timestamp, dataList)
-              : (p.dataIndex ?? 0);
-            return {
-              dataIndex: newIdx,
-              timestamp: p.timestamp,
-              value: p.value
-            };
-          });
+            // Remap dataIndex from timestamp using current data
+            const remappedPoints = (drawing.points || []).map((p: any) => {
+              const newIdx = dataList.length > 0 && p.timestamp > 0
+                ? timestampToDataIndex(p.timestamp, dataList)
+                : (p.dataIndex ?? 0);
+              return {
+                dataIndex: newIdx,
+                timestamp: p.timestamp,
+                value: p.value
+              };
+            });
 
-          chart.createOverlay({
-            id: drawing.id,
-            name: drawing.name,
-            points: remappedPoints,
-            styles: drawing.styles,
-            extendData: drawing.extendData,
-            lock: drawing.lock,
-            visible: drawing.visible,
-            mode: drawing.mode,
-          });
-        } catch (e) {
-          console.warn('Failed to restore drawing:', drawing.name, e);
+            chart.createOverlay({
+              id: drawing.id,
+              name: drawing.name,
+              points: remappedPoints,
+              styles: drawing.styles,
+              extendData: drawing.extendData,
+              lock: drawing.lock,
+              visible: drawing.visible,
+              mode: drawing.mode,
+            });
+            finalizeRestoredOverlay(chart, drawing.id);
+          } catch (e) {
+            console.warn('Failed to restore drawing:', drawing.name, e);
+          }
         }
+      } finally {
+        (chart as any).__is_restoring_history__ = false;
       }
+      resetHistoryBaseline(chart);
+      window.dispatchEvent(new CustomEvent('update-layer-panel'));
     } catch (e) {
       console.warn('Drawing load error:', e);
     }
@@ -10123,12 +12705,19 @@ export default function TickerPenProWidget({
           );
           saveDrawingsToIndexedDB(prevSym, userDrawings, dataList);
 
-          // Clear previous symbol's drawings from chart instance so they do not leak
-          for (const o of userDrawings) {
-            try {
-              chart.removeOverlay({ id: o.id });
-            } catch (e) {}
+          // Clear previous symbol's drawings cleanly without polluting history stack
+          suppressHistorySaveUntilRef.current = Date.now() + 250;
+          (chart as any).__is_restoring_history__ = true;
+          try {
+            for (const o of userDrawings) {
+              try {
+                chart.removeOverlay({ id: o.id });
+              } catch (e) {}
+            }
+          } finally {
+            (chart as any).__is_restoring_history__ = false;
           }
+          resetHistoryBaseline(chart);
         }
       } catch (e) {}
     }
@@ -10168,6 +12757,7 @@ export default function TickerPenProWidget({
   // Custom high-quality screenshot capture and event listener
   useEffect(() => {
     const handleTriggerScreenshot = async () => {
+      if (layout && layout !== '1' && !isActive) return;
       const coreChart = getCoreChart();
       if (!coreChart) {
         alert('Chart is not ready yet');
@@ -10219,6 +12809,7 @@ export default function TickerPenProWidget({
       }
 
       if (imgUrl) {
+        announcePanelOpen('screenshot', 'modal');
         setScreenshotUrl(imgUrl);
         setShowScreenshotModal(true);
       } else {
@@ -10230,7 +12821,7 @@ export default function TickerPenProWidget({
     return () => {
       window.removeEventListener('trigger-custom-screenshot', handleTriggerScreenshot);
     };
-  }, [styles, symbol]);
+  }, [styles, symbol, layout, isActive]);
 
   // Intercept symbol clicks to open custom React modal (independent of chart mount lifecycle)
   useEffect(() => {
@@ -10242,6 +12833,7 @@ export default function TickerPenProWidget({
         if (isActive && periodBarRef.current && periodBarRef.current.contains(symbolBtn)) {
           e.stopPropagation();
           e.preventDefault();
+          announcePanelOpen('symbol-search', 'modal');
           setSymbolSearchQuery('');
           setActiveSearchTab('ALL');
           setShowSymbolSearchModal(true);
@@ -10254,45 +12846,86 @@ export default function TickerPenProWidget({
     };
   }, [isActive]);
 
-  // Capture initial state when chart is ready
+  // Keep latest history handlers accessible from DOM/window listeners without stale closures
+  const latestHistoryHandlersRef = useRef({
+    scheduleSaveHistoryState,
+    handleUndo,
+    handleRedo,
+  });
+  latestHistoryHandlersRef.current = {
+    scheduleSaveHistoryState,
+    handleUndo,
+    handleRedo,
+  };
+
+  // Seed initial baseline snapshot once chart is ready
   useEffect(() => {
     const timer = setTimeout(() => {
       const activeChart = getCoreChart();
-      if (activeChart && historyStateRef.current.currentSnapshot === null) {
+      if (activeChart && historyStateRef.current.undoStack.length === 0 && historyStateRef.current.redoStack.length === 0 && (historyStateRef.current.currentSnapshot?.length || 0) === 0) {
         historyStateRef.current.currentSnapshot = getDrawingsSnapshot(activeChart);
       }
-    }, 1000);
+    }, 300);
     return () => clearTimeout(timer);
   }, []);
 
-  // Listen for mouseup to save history state after drag ends
+  // Track pointer drags inside chart container so mid-drag frames never push partial history steps
   useEffect(() => {
-    const handleMouseUp = () => {
-      setTimeout(() => {
-        saveHistoryState();
-      }, 50);
+    const container = containerRef.current;
+    if (!container) return;
+    const handleCanvasPointerDown = () => {
+      isPointerDownOnChartRef.current = true;
     };
-    window.addEventListener('mouseup', handleMouseUp);
+    const handleWindowPointerUp = () => {
+      if (!isPointerDownOnChartRef.current) return;
+      isPointerDownOnChartRef.current = false;
+      latestHistoryHandlersRef.current.scheduleSaveHistoryState(70);
+    };
+    const handleWindowPointerCancel = () => {
+      isPointerDownOnChartRef.current = false;
+    };
+    container.addEventListener('mousedown', handleCanvasPointerDown, true);
+    window.addEventListener('mouseup', handleWindowPointerUp);
+    window.addEventListener('blur', handleWindowPointerCancel);
+    window.addEventListener('pointercancel', handleWindowPointerCancel);
     return () => {
-      window.removeEventListener('mouseup', handleMouseUp);
+      isPointerDownOnChartRef.current = false;
+      container.removeEventListener('mousedown', handleCanvasPointerDown, true);
+      window.removeEventListener('mouseup', handleWindowPointerUp);
+      window.removeEventListener('blur', handleWindowPointerCancel);
+      window.removeEventListener('pointercancel', handleWindowPointerCancel);
     };
   }, [isActive]);
 
-  // Listen for save-history-state, trigger-undo, and trigger-redo events
+  // Listen for drawing completion, save-history-state, trigger-undo, and trigger-redo events
   useEffect(() => {
-    const handleSaveHistory = () => saveHistoryState();
-    const handleTriggerUndo = () => handleUndo();
-    const handleTriggerRedo = () => handleRedo();
+    const handleSaveHistory = () => latestHistoryHandlersRef.current.scheduleSaveHistoryState(60);
+    const handleDrawEndHistory = (e: Event) => {
+      const ov = (e as CustomEvent)?.detail?.overlay || (e as CustomEvent)?.detail;
+      if (isInternalHistoryOverlay(ov, getCoreChart())) return;
+      latestHistoryHandlersRef.current.scheduleSaveHistoryState(60);
+    };
+    const handleTriggerUndo = () => latestHistoryHandlersRef.current.handleUndo();
+    const handleTriggerRedo = () => latestHistoryHandlersRef.current.handleRedo();
+    const handleTriggerResetScale = () => resetScaleRef.current?.();
 
     window.addEventListener('save-history-state', handleSaveHistory);
+    window.addEventListener('tickerpen-draw-end', handleDrawEndHistory);
     if (isActive) {
       window.addEventListener('trigger-undo', handleTriggerUndo);
       window.addEventListener('trigger-redo', handleTriggerRedo);
+      window.addEventListener('trigger-reset-chart-scale', handleTriggerResetScale);
     }
     return () => {
+      if (saveHistoryTimerRef.current) {
+        clearTimeout(saveHistoryTimerRef.current);
+        saveHistoryTimerRef.current = null;
+      }
       window.removeEventListener('save-history-state', handleSaveHistory);
+      window.removeEventListener('tickerpen-draw-end', handleDrawEndHistory);
       window.removeEventListener('trigger-undo', handleTriggerUndo);
       window.removeEventListener('trigger-redo', handleTriggerRedo);
+      window.removeEventListener('trigger-reset-chart-scale', handleTriggerResetScale);
     };
   }, [isActive]);
 
@@ -10328,8 +12961,44 @@ export default function TickerPenProWidget({
 
     window.addEventListener('trigger-delete-selected', handleTriggerDeleteSelected);
 
+    const handleOpenSymbolSearch = () => {
+      announcePanelOpen('symbol-search', 'modal');
+      setSymbolSearchQuery('');
+      setActiveSearchTab('ALL');
+      setShowSymbolSearchModal(true);
+    };
+    const handleOpenIndicators = () => {
+      const indBtn = periodBarRef.current?.querySelector('.custom-indicators-btn') as HTMLElement | null;
+      if (indBtn) indBtn.click();
+    };
+    const handleToggleReplay = () => {
+      replayActionRef.current.toggleFromToolbar();
+    };
+    const handleToggleFullscreen = () => {
+      if (containerRef.current) {
+        toggleElementFullscreen(resolveFullscreenTarget(containerRef.current));
+      }
+    };
+    const handleShortcutQuickOrder = (e: Event) => {
+      const side = (e as CustomEvent<{ side?: 'buy' | 'sell' }>).detail?.side;
+      if (side === 'buy' || side === 'sell') {
+        latestQuickOrderRef.current(side, 0);
+      }
+    };
+
+    window.addEventListener('open-symbol-search', handleOpenSymbolSearch);
+    window.addEventListener('open-custom-indicators', handleOpenIndicators);
+    window.addEventListener('toggle-bar-replay', handleToggleReplay);
+    window.addEventListener('toggle-chart-fullscreen', handleToggleFullscreen);
+    window.addEventListener('trigger-quick-order', handleShortcutQuickOrder);
+
     return () => {
       window.removeEventListener('trigger-delete-selected', handleTriggerDeleteSelected);
+      window.removeEventListener('open-symbol-search', handleOpenSymbolSearch);
+      window.removeEventListener('open-custom-indicators', handleOpenIndicators);
+      window.removeEventListener('toggle-bar-replay', handleToggleReplay);
+      window.removeEventListener('toggle-chart-fullscreen', handleToggleFullscreen);
+      window.removeEventListener('trigger-quick-order', handleShortcutQuickOrder);
     };
   }, [isActive]);
 
@@ -10349,6 +13018,9 @@ export default function TickerPenProWidget({
   // Update Symbol dynamically when prop changes
   useEffect(() => {
     setLogoError(false);
+    if (replayStatusRef.current !== 'idle') {
+      replayActionRef.current.exitReplaySilent();
+    }
     const chart = chartInstanceRef.current;
     if (chart) {
       const currentSymbol = chart.getSymbol();
@@ -10365,10 +13037,12 @@ export default function TickerPenProWidget({
 
               // Set symbol on the chart
               chart.setSymbol(newSymbolMapped);
+              window.dispatchEvent(new CustomEvent('refresh-volume-footprint-data'));
               resetYAxes();
 
               if (coreChart && Array.isArray(freshData) && freshData.length > 0) {
                 lastRawDataRef.current = freshData;
+                updateLiveMarketPrice(freshData[freshData.length - 1]?.close);
                 const chartStore = (coreChart as any)._chartStore;
                 const timeScaleStore = typeof chartStore?.getTimeScaleStore === 'function'
                   ? chartStore.getTimeScaleStore()
@@ -10394,9 +13068,11 @@ export default function TickerPenProWidget({
                 // Re-subscribe live streaming data feed
                 datafeedRef.current.subscribe(newSymbolMapped, currentPeriod, (tick) => {
                   if (coreChart && typeof coreChart.updateData === 'function') {
+                    if ((coreChart as any).__replay_mode__ || (coreChart as any).__replay_selecting__) return;
                     const isHA = chartTypeRef.current === 'heikin_ashi';
                     const procTick = isHA ? calculateHeikinAshiTick(tick, lastRawDataRef.current) : tick;
                     coreChart.updateData(procTick);
+                    updateLiveMarketPrice(tick?.close, { candle: tick, source: 'live' });
                   }
                 });
               }
@@ -10427,7 +13103,10 @@ export default function TickerPenProWidget({
         (window as any).__custom_timezone__ = styles.scalesTimezone;
       }
 
-      (window as any).__status_indicator_values__ = styles.statusIndicatorValues !== false;
+      if (typeof window !== 'undefined' && (isActiveRef.current || idx === 0 || idx === undefined)) {
+        (window as any).__status_indicator_values__ = styles.statusIndicatorValues !== false;
+        (window as any).__chart_styles__ = styles;
+      }
 
       const coreChart = getCoreChart();
       if (coreChart) {
@@ -10524,12 +13203,12 @@ export default function TickerPenProWidget({
                 ? chartTypeRef.current
                 : 'candle_solid')) as any,
             bar: {
-              upColor: styles.candleUpColor,
-              downColor: styles.candleDownColor,
-              upBorderColor: styles.candleUpBorderColor ?? styles.candleUpColor,
-              downBorderColor: styles.candleDownBorderColor ?? styles.candleDownColor,
-              upWickColor: styles.candleUpWickColor ?? styles.candleUpColor,
-              downWickColor: styles.candleDownWickColor ?? styles.candleDownColor,
+              upColor: isLadderChartType(chartTypeRef.current) ? 'rgba(0,0,0,0)' : (styles.candleUpColor ?? '#089981'),
+              downColor: isLadderChartType(chartTypeRef.current) ? 'rgba(0,0,0,0)' : (styles.candleDownColor ?? '#f23645'),
+              upBorderColor: isLadderChartType(chartTypeRef.current) ? 'rgba(0,0,0,0)' : (styles.candleUpBorderColor ?? styles.candleUpColor ?? '#089981'),
+              downBorderColor: isLadderChartType(chartTypeRef.current) ? 'rgba(0,0,0,0)' : (styles.candleDownBorderColor ?? styles.candleDownColor ?? '#f23645'),
+              upWickColor: isLadderChartType(chartTypeRef.current) ? 'rgba(0,0,0,0)' : (styles.candleUpWickColor ?? styles.candleUpColor ?? '#089981'),
+              downWickColor: isLadderChartType(chartTypeRef.current) ? 'rgba(0,0,0,0)' : (styles.candleDownWickColor ?? styles.candleDownColor ?? '#f23645'),
             },
             priceMark: {
               high: {
@@ -10665,7 +13344,7 @@ export default function TickerPenProWidget({
         if (typeof coreChart.createIndicator === 'function' && typeof coreChart.removeIndicator === 'function') {
           const toggleIndicator = (name: string, active: boolean) => {
             if (active) {
-              try { coreChart.createIndicator({ name: name, paneId: 'candle_pane' }, false); } catch (e) { }
+              try { coreChart.createIndicator({ name: name, paneId: 'candle_pane' }, true); } catch (e) { }
             } else {
               try { coreChart.removeIndicator({ paneId: 'candle_pane', name: name }); } catch (e) { }
             }
@@ -10676,7 +13355,6 @@ export default function TickerPenProWidget({
           toggleIndicator('BASELINE_OVERLAY', chartTypeRef.current === 'baseline');
           toggleIndicator('VOLUME_PROFILE_OVERLAY', chartTypeRef.current === 'volume_profile');
           toggleIndicator('MARKET_PROFILE_OVERLAY', chartTypeRef.current === 'market_profile');
-          toggleIndicator('FOOTPRINT_OVERLAY', chartTypeRef.current === 'footprint');
         }
 
         // Enforce pane options (margins, scrollZoomEnabled, dragEnabled) via setPaneOptions
@@ -10822,6 +13500,15 @@ export default function TickerPenProWidget({
           } catch (e) {
             console.warn('Error setting timezone on chart:', e);
           }
+        }
+        // Recalculate & repaint active footprint / orderflow overlay immediately when any setting changes.
+        if (isLadderChartType(chartTypeRef.current) && typeof coreChart.overrideIndicator === 'function') {
+          try {
+            coreChart.overrideIndicator({
+              name: chartTypeRef.current === 'orderflow' ? 'ORDERFLOW_OVERLAY' : 'FOOTPRINT_OVERLAY',
+              paneId: 'candle_pane',
+            });
+          } catch { /* ignore if overlay not mounted yet */ }
         }
         // Force full chart repaint
         if (typeof coreChart.invalidate === 'function') {
@@ -11052,6 +13739,13 @@ export default function TickerPenProWidget({
     };
     const periodText = chartInstanceRef.current?.getPeriod()?.text ?? 'D';
 
+    const isSelectedPane = !layout || layout === '1' || isActive;
+    const showInstrumentBar = !layoutSyncState.instrumentBar || isSelectedPane;
+    const showBuySellButtons = !layoutSyncState.buySellButtons || isSelectedPane;
+    if (!showInstrumentBar && !showBuySellButtons && activeIndicators.length === 0) {
+      return null;
+    }
+
     return (
       <div
         className="custom-chart-top-left-overlay"
@@ -11070,6 +13764,7 @@ export default function TickerPenProWidget({
         }}
       >
         {/* Main Instrument OHLC Heading */}
+        {showInstrumentBar && (
         <div
           className="custom-chart-status-line-instrument"
           style={{
@@ -11214,59 +13909,100 @@ export default function TickerPenProWidget({
             </span>
           )}
 
-          {statusLine.statusLastDayChange && lastDayChangeText && (
-            <span style={{ color: lastDayChangeColor, marginLeft: '4px' }}>
-              {lastDayChangeText}
-            </span>
-          )}
-
+          {isLadderChartType(chartType) && statusLine.statusVolume && v > 0 && (() => {
+            const coreChart = getCoreChart();
+            const sym = coreChart?.getSymbol?.() || symbol;
+            const per = coreChart?.getPeriod?.() || currentPeriod;
+            const summary = getVolumeFootprintBarSummary(sym, per, activeData);
+            const deltaColor = summary.delta >= 0 ? '#089981' : '#f23645';
+            return (
+              <span style={{ display: 'inline-flex', gap: '8px', marginLeft: '4px' }}>
+                <span>Buy <span style={{ color: '#089981' }}>{formatVol(summary.buyVolume)}</span></span>
+                <span>Sell <span style={{ color: '#f23645' }}>{formatVol(summary.sellVolume)}</span></span>
+                <span>Delta <span style={{ color: deltaColor }}>{summary.delta >= 0 ? '+' : '-'}{formatVol(Math.abs(summary.delta))}</span></span>
+              </span>
+            );
+          })()}
 
         </div>
+        )}
 
-        {/* Indicator Dropdown Arrow & Indicator Values */}
+        {/* Quick Buy / Sell Bar directly below the instrument status bar */}
+        {showBuySellButtons && (() => {
+          const rawBars = lastRawDataRef.current;
+          const rawClose = Array.isArray(rawBars) && rawBars.length > 0 ? Number(rawBars[rawBars.length - 1]?.close) : NaN;
+          const dataList = typeof coreChart?.getDataList === 'function' ? coreChart.getDataList() : [];
+          const latestClose = dataList.length > 0 ? Number(dataList[dataList.length - 1]?.close) : NaN;
+          const marketPrice = (liveMarketPrice !== null && Number.isFinite(liveMarketPrice))
+            ? liveMarketPrice
+            : Number.isFinite(rawClose)
+              ? rawClose
+              : Number.isFinite(latestClose)
+                ? latestClose
+                : null;
+          return (
+            <QuickOrderButtons
+              price={marketPrice}
+              precision={precision}
+              quantity={orderQuantity}
+              onQuantityChange={setOrderQuantity}
+              isLightChart={isLight}
+              onSell={() => handleQuickOrder('sell', marketPrice ?? 0)}
+              onBuy={() => handleQuickOrder('buy', marketPrice ?? 0)}
+            />
+          );
+        })()}
+
         {activeIndicators.length > 0 && (
           <div
-            className="custom-chart-indicators-legend-list"
+            className="custom-chart-indicator-dropdown-row"
             style={{
               display: 'flex',
               flexDirection: 'column',
+              alignItems: 'flex-start',
               gap: '2px',
-              fontFamily: 'var(--font-sans)',
-              fontSize: '12px',
-              color: '#d1d4dc',
-              userSelect: 'none',
+              marginLeft: 0,
+              maxWidth: 'calc(100% - 16px)',
+              padding: 0,
+              background: 'transparent',
+              boxShadow: 'none',
               pointerEvents: 'auto',
-              width: '100%',
-              paddingLeft: '1px'
+              boxSizing: 'border-box',
             }}
           >
-            {/* Arrow Dropdown Button */}
-            <div
-              onClick={(e) => {
-                e.stopPropagation();
-                setIndicatorsExpanded(!indicatorsExpanded);
+          <button
+              type="button"
+              aria-label={indicatorsExpanded ? 'Collapse indicator values' : 'Show indicator values'}
+              aria-expanded={indicatorsExpanded}
+              onMouseDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                setIndicatorsExpanded(value => !value);
               }}
               style={{
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                width: '25px',
-                height: '16px',
-                background: statusLine.statusIndicatorBg ? statusLine.statusIndicatorBgColor : 'transparent',
+                width: '22px',
+                height: '22px',
+                padding: 0,
+                marginLeft: 0,
                 border: 'none',
-                borderRadius: '2px',
-                cursor: 'pointer',
+                borderRadius: '4px',
                 color: '#d1d4dc',
-                transition: 'all 0.2s'
+                background: isLight ? 'rgba(19, 23, 34, 0.08)' : 'rgba(255, 255, 255, 0.08)',
+                cursor: 'pointer',
+                pointerEvents: 'auto',
               }}
               title={indicatorsExpanded ? "Collapse Indicator Values" : "Show Indicator Values"}
               onMouseEnter={(e) => {
-                e.currentTarget.style.color = '#ffffff';
-                e.currentTarget.style.background = statusLine.statusIndicatorBg ? statusLine.statusIndicatorBgColor : 'rgba(255, 255, 255, 0.08)';
+                e.currentTarget.style.color = isLight ? '#131722' : '#ffffff';
+                e.currentTarget.style.background = isLight ? 'rgba(19, 23, 34, 0.14)' : 'rgba(255, 255, 255, 0.14)';
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.color = '#d1d4dc';
-                e.currentTarget.style.background = statusLine.statusIndicatorBg ? statusLine.statusIndicatorBgColor : 'transparent';
+                e.currentTarget.style.color = isLight ? '#131722' : '#d1d4dc';
+                e.currentTarget.style.background = isLight ? 'rgba(19, 23, 34, 0.08)' : 'rgba(255, 255, 255, 0.08)';
               }}
             >
               <svg
@@ -11285,7 +14021,7 @@ export default function TickerPenProWidget({
               >
                 <polyline points="6 9 12 15 18 9"></polyline>
               </svg>
-            </div>
+            </button>
 
             {/* Indicator Value Lines (shown when expanded, under the arrow) */}
             {indicatorsExpanded && activeIndicators.map((ind, index) => {
@@ -11326,11 +14062,12 @@ export default function TickerPenProWidget({
                   const tooltipStyles = chartStyles.indicator?.tooltip || {};
                   const defaultValue = tooltipStyles.defaultValue ?? '-';
 
-                  return figures.map((fig: any, figIdx: number) => {
+                    return figures.map((fig: any, figIdx: number) => {
+                      if (typeof fig?.key === 'string' && (fig.key.startsWith('__footprintScale') || fig.key.startsWith('__orderflowScale'))) return null;
                     if (!fig || typeof fig.key !== 'string') return null;
                     const val = indData[fig.key];
                     let valText = defaultValue;
-                    if (typeof val === 'number') {
+                    if (typeof val === 'number' && Number.isFinite(val)) {
                       valText = val.toLocaleString('en-US', {
                         minimumFractionDigits: precision,
                         maximumFractionDigits: precision
@@ -11368,11 +14105,15 @@ export default function TickerPenProWidget({
                     if (typeof fig.styles === 'function') {
                       try {
                         const cbData = {
-                          prev: { tickerPenData: dataList[targetIdx - 1], indicatorData: result[targetIdx - 1] },
-                          current: { tickerPenData: dataList[targetIdx], indicatorData: result[targetIdx] },
-                          next: { tickerPenData: dataList[targetIdx + 1], indicatorData: result[targetIdx + 1] }
+                          data: {
+                            prev: result[targetIdx - 1],
+                            current: result[targetIdx],
+                            next: result[targetIdx + 1]
+                          },
+                          indicator: nativeInd,
+                          defaultStyles: defaultIndicatorStyles
                         };
-                        ss = fig.styles(cbData, nativeInd, defaultIndicatorStyles) || {};
+                        ss = fig.styles(cbData) || {};
                       } catch (err) { }
                     }
 
@@ -11380,7 +14121,7 @@ export default function TickerPenProWidget({
 
                     let label = (fig.title || '').trim();
                     if (label.endsWith(':')) label = label.slice(0, -1).trim();
-                    if (label.endsWith('：')) label = label.slice(0, -1).trim();
+                    if (label.endsWith('ï¼š')) label = label.slice(0, -1).trim();
 
                     return {
                       label: label,
@@ -11400,23 +14141,43 @@ export default function TickerPenProWidget({
                 const dataIndex = (targetIdx >= 0 && targetIdx < tickerPenDataList.length) ? targetIdx : (tickerPenDataList.length - 1);
                 const k = tickerPenDataList[dataIndex];
                 const volume = k ? k.volume : 0;
-                let formattedVolume = '-';
-                if (typeof volume === 'number') {
-                  if (volume >= 1e9) {
-                    formattedVolume = (volume / 1e9).toFixed(2) + 'B';
-                  } else if (volume >= 1e6) {
-                    formattedVolume = (volume / 1e6).toFixed(2) + 'M';
-                  } else if (volume >= 1e3) {
-                    formattedVolume = (volume / 1e3).toFixed(2) + 'K';
-                  } else {
-                    formattedVolume = volume.toFixed(0);
-                  }
-                }
+                const formattedVolume = typeof volume === 'number' ? formatCompactVolume(volume) : '-';
                 const color = k ? (k.close >= k.open ? '#089981' : '#f23645') : '#d1d4dc';
-                values = [{ label: 'Volume', value: formattedVolume, color }];
+                  const ticker = String(symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+                  const quote = ['USDT', 'USDC', 'BUSD', 'USD', 'BTC', 'ETH'].find(asset => ticker.endsWith(asset));
+                  const base = quote ? ticker.slice(0, -quote.length) : ticker;
+                  values = [{ label: `Vol ${base || 'Volume'}`, value: formattedVolume, color }];
+              }
+              if (ind.name === 'VOL_DELTA_OVERLAY') {
+                const tickerPenDataList = coreChart && typeof coreChart.getDataList === 'function' ? coreChart.getDataList() : [];
+                const dataIndex = (targetIdx >= 0 && targetIdx < tickerPenDataList.length) ? targetIdx : (tickerPenDataList.length - 1);
+                const native = coreChart?.getIndicators?.({ paneId: ind.paneId });
+                const nativeInd = Array.isArray(native)
+                  ? (native.find((x: any) => x.id === ind.id) || native.find((x: any) => x.name === ind.name) || native[0])
+                  : native;
+                const pt = nativeInd?.result?.[dataIndex];
+                const k = tickerPenDataList[dataIndex];
+                const upColor = nativeInd?.styles?.bars?.[0]?.color || '#26a69a';
+                const downColor = nativeInd?.styles?.bars?.[1]?.color || '#ef5350';
+                const maColor = nativeInd?.styles?.lines?.[0]?.color || '#ff9800';
+                if (pt) {
+                  const isUpCandle = k ? Number(k.close ?? 0) >= Number(k.open ?? 0) : pt.delta >= 0;
+                  values = [
+                    { label: 'Vol', value: formatCompactVolume(pt.volume), color: isUpCandle ? upColor : downColor },
+                    { label: 'Buy', value: formatCompactVolume(pt.buyVolume), color: upColor },
+                    { label: 'Sell', value: formatCompactVolume(pt.sellVolume), color: downColor },
+                    { label: '\u0394', value: formatCompactVolume(pt.delta, true), color: pt.delta >= 0 ? upColor : downColor },
+                    ...(typeof pt.ma === 'number' && Number.isFinite(pt.ma)
+                      ? [{ label: 'MA', value: formatCompactVolume(pt.ma), color: maColor }]
+                      : []),
+                  ];
+                }
               }
 
               const getLegacyHeading = (n: string) => {
+                if (n === 'PIVOTS_STANDARD') return 'Pivot Points Standard';
+                if (n === 'AUTO_FIB_RETRACEMENT') return 'Auto Fib Retracement';
+                if (n === 'SUPPORT_RESISTANCE_CHANNELS') return 'Support Resistance Channels';
                 const u = n.toUpperCase();
                 const cc = getCoreChart();
                 let nativeInd: any = null;
@@ -11428,14 +14189,20 @@ export default function TickerPenProWidget({
                       : indicators;
                   } catch (e) { }
                 }
-                const calcParams = nativeInd?.calcParams;
-                if (u === 'MA' || u === 'SMA') return (calcParams && calcParams.length > 0) ? `MA(${calcParams.join(',')})` : 'MA(9)';
-                if (u === 'EMA') return (calcParams && calcParams.length > 0) ? `EMA(${calcParams.join(',')})` : 'EMA(9)';
+                const snapCalcParams = hiddenIndicatorsRef.current.get(ind.id || `${ind.paneId}::${ind.name}`)?.calcParams;
+                const calcParams = nativeInd?.calcParams ?? snapCalcParams ?? ind.calcParams;
+                if (u === 'MA') return (calcParams && calcParams.length > 0) ? `MA(${calcParams.join(',')})` : 'MA(5,10,30,60)';
+                if (u === 'SMA') return (calcParams && calcParams.length > 0) ? `SMA(${calcParams.join(',')})` : 'SMA(14)';
+                if (u === 'EMA') return (calcParams && calcParams.length > 0) ? `EMA(${calcParams.join(',')})` : 'EMA(6,12,20)';
                 if (u === 'BOLL') return (calcParams && calcParams.length > 0) ? `BOLL(${calcParams.join(',')})` : 'BOLL(20,2)';
-                if (u === 'VOL') return `VOL · ${symbol.toUpperCase().replace('USDT', '').replace('-', '').replace('/', '')}`;
+                if (u === 'VOL') return `VOL Â· ${symbol.toUpperCase().replace('USDT', '').replace('-', '').replace('/', '')}`;
                 if (u === 'VOL OVERLAY') {
-                  const paramVal = (calcParams && calcParams[0] !== undefined) ? calcParams[0] : 0.24;
-                  return `VOL OVERLAY(${paramVal}) · ${symbol.toUpperCase().replace('USDT', '').replace('-', '').replace('/', '')}`;
+                  const paramVal = (calcParams && calcParams[0] !== undefined) ? calcParams[0] : 0.6;
+                  return `VOL OVERLAY(${paramVal}) Â· ${symbol.toUpperCase().replace('USDT', '').replace('-', '').replace('/', '')}`;
+                }
+                if (u === 'VOL_DELTA_OVERLAY') {
+                  const paramsText = (calcParams && calcParams.length > 0) ? calcParams.join(',') : '0.75,20,28';
+                  return `VOL \u0394(${paramsText}) \u00b7 ${symbol.toUpperCase().replace('USDT', '').replace('-', '').replace('/', '')}`;
                 }
                 if (u === 'RSI') return (calcParams && calcParams.length > 0) ? `RSI(${calcParams.join(',')})` : 'RSI(14)';
                 if (u === 'MACD') return (calcParams && calcParams.length > 0) ? `MACD(${calcParams.join(',')})` : 'MACD(12,26,9)';
@@ -11457,12 +14224,31 @@ export default function TickerPenProWidget({
                 if (u === 'NATR') return (calcParams && calcParams.length > 0) ? `NATR(${calcParams.join(',')})` : 'NATR(14)';
                 if (u === 'STDDEV') return (calcParams && calcParams.length > 0) ? `STDDEV(${calcParams.join(',')})` : 'STDDEV(20)';
                 if (u === 'ATR') return (calcParams && calcParams.length > 0) ? `ATR(${calcParams.join(',')})` : 'ATR(14)';
-                return n;
+                if (u === 'AVP') return 'AVP';
+                if (u === 'HMA') return (calcParams && calcParams.length > 0) ? `HMA(${calcParams.join(',')})` : 'HMA(9)';
+                if (u === 'VWMA') return (calcParams && calcParams.length > 0) ? `VWMA(${calcParams.join(',')})` : 'VWMA(20)';
+                if (u === 'SUPERTREND') return (calcParams && calcParams.length > 0) ? `Supertrend(${calcParams.join(',')})` : 'Supertrend(10,3)';
+                if (u === 'ICHIMOKU') return (calcParams && calcParams.length > 0) ? `Ichimoku(${calcParams.join(',')})` : 'Ichimoku(9,26,52,26)';
+                if (u === 'DONCHIAN') return (calcParams && calcParams.length > 0) ? `Donchian(${calcParams.join(',')})` : 'Donchian(20)';
+                if (u === 'KELTNER') return (calcParams && calcParams.length > 0) ? `Keltner(${calcParams.join(',')})` : 'Keltner(20,2,10)';
+                if (u === 'ANCHORED_VWAP') return (calcParams && calcParams.length > 0) ? `AVWAP(${calcParams.join(',')})` : 'AVWAP(50)';
+                if (u === 'ZIGZAG') return (calcParams && calcParams.length > 0) ? `ZigZag(${calcParams.join(',')})` : 'ZigZag(1.5,10)';
+                if (u === 'VOLUME_PROFILE') return (calcParams && calcParams.length > 0) ? `Volume Profile(${calcParams.join(',')})` : 'Volume Profile(24,70)';
+                if (u === 'FVG_SMC') return (calcParams && calcParams.length > 0) ? `FVG / BOS(${calcParams.join(',')})` : 'FVG / BOS(12,5)';
+                if (u === 'CVD') return (calcParams && calcParams.length > 0) ? `CVD(${calcParams.join(',')})` : 'CVD(14)';
+                if (u === 'CMF') return (calcParams && calcParams.length > 0) ? `CMF(${calcParams.join(',')})` : 'CMF(20)';
+                if (u === 'SQZMOM') return (calcParams && calcParams.length > 0) ? `SQZMOM(${calcParams.join(',')})` : 'SQZMOM(20,2,20,1.5)';
+                if (u === 'CHOP') return (calcParams && calcParams.length > 0) ? `CHOP(${calcParams.join(',')})` : 'CHOP(14)';
+                if (u === 'TSI') return (calcParams && calcParams.length > 0) ? `TSI(${calcParams.join(',')})` : 'TSI(25,13,13)';
+                if (u === 'UO') return (calcParams && calcParams.length > 0) ? `UO(${calcParams.join(',')})` : 'UO(7,14,28)';
+                if (u === 'BBW') return (calcParams && calcParams.length > 0) ? `BBW(${calcParams.join(',')})` : 'BBW(20,2)';
+                if (u === 'BBP') return (calcParams && calcParams.length > 0) ? `%B(${calcParams.join(',')})` : '%B(20,2)';
+                return (calcParams && calcParams.length > 0) ? `${n}(${calcParams.join(',')})` : n;
               };
 
               return (
                 <div
-                  key={ind.id || `${ind.paneId}-${ind.name}`}
+                  key={ind.id || `${ind.paneId}::${ind.name}`}
                   className="custom-indicator-legend-row"
                   style={{
                     display: 'flex',
@@ -11474,7 +14260,8 @@ export default function TickerPenProWidget({
                     cursor: 'pointer',
                     minHeight: '22px',
                     boxSizing: 'border-box',
-                    overflow: 'hidden'
+                    overflow: 'visible',
+                    whiteSpace: 'nowrap'
                   }}
                 >
                   {/* Separate Action Toolbar (Heading, Eye, Settings, Delete) - Shown in front of values on hover */}
@@ -11484,18 +14271,16 @@ export default function TickerPenProWidget({
                       position: 'absolute',
                       left: 0,
                       top: 0,
-                      bottom: 0,
+                      height: '22px',
                       display: 'flex',
                       alignItems: 'center',
                       gap: '6px',
-                      backgroundColor: 'rgba(20, 22, 30, 0.98)',
                       padding: '0 8px',
                       zIndex: 10,
-                      borderRight: '1px solid #2a2e39',
-                      borderRadius: '4px 0 0 4px'
+                      boxSizing: 'border-box'
                     }}
                   >
-                    <span style={{ fontWeight: 600, color: '#ffffff', fontSize: '11.5px', whiteSpace: 'nowrap' }}>
+                    <span style={{ fontWeight: 600, fontSize: '11.5px', whiteSpace: 'nowrap' }}>
                       {getLegacyHeading(ind.name)}
                     </span>
 
@@ -11506,18 +14291,57 @@ export default function TickerPenProWidget({
                         const cc = getCoreChart();
                         if (cc) {
                           const newVis = !ind.visible;
+                          const occIdx = getStudyOccurrence(cc, ind.name, ind.paneId, ind.id);
+                          const snapKey = ind.id || `${ind.paneId}::${ind.name}`;
                           if (ind.paneId === 'candle_pane') {
                             cc.overrideIndicator({ id: ind.id, name: ind.name, paneId: 'candle_pane', visible: newVis });
                           } else {
                             if (!newVis) {
-                              hiddenIndicatorsRef.current.add(`${ind.paneId}-${ind.name}`);
-                              cc.removeIndicator({ paneId: ind.paneId, id: ind.id, name: ind.name });
+                              const liveList = cc.getIndicators?.({ paneId: ind.paneId });
+                              const liveInd = Array.isArray(liveList)
+                                ? (liveList.find((x: any) => x.id === ind.id) || liveList.find((x: any) => x.name === ind.name) || liveList[0])
+                                : liveList;
+                              const paneObj = (cc as any)._drawPanes?.find?.((p: any) => p.getId?.() === ind.paneId);
+                              const paneHeight = paneObj?.getBounding?.()?.height || paneHeightsRef.current[ind.paneId] || 160;
+                              hiddenIndicatorsRef.current.set(snapKey, {
+                                id: liveInd?.id || ind.id || snapKey,
+                                name: ind.name,
+                                paneId: ind.paneId,
+                                calcParams: Array.isArray(liveInd?.calcParams) ? JSON.parse(JSON.stringify(liveInd.calcParams)) : (ind.calcParams ? [...ind.calcParams] : undefined),
+                                styles: liveInd?.styles ? JSON.parse(JSON.stringify(liveInd.styles)) : undefined,
+                                figures: Array.isArray(liveInd?.figures) ? [...liveInd.figures] : undefined,
+                                height: paneHeight
+                              });
+                              cc.removeIndicator(ind.id ? { id: ind.id, paneId: ind.paneId } : { paneId: ind.paneId, name: ind.name });
                             } else {
-                              hiddenIndicatorsRef.current.delete(`${ind.paneId}-${ind.name}`);
-                              cc.createIndicator({ name: ind.name, id: ind.id, paneId: ind.paneId }, true);
+                              const snap = hiddenIndicatorsRef.current.get(snapKey);
+                              hiddenIndicatorsRef.current.delete(snapKey);
+                              cc.createIndicator({
+                                name: ind.name,
+                                id: snap?.id || ind.id,
+                                paneId: ind.paneId,
+                                ...(snap?.calcParams ? { calcParams: snap.calcParams } : {}),
+                                ...(snap?.styles ? { styles: snap.styles } : {})
+                              }, true);
+                              const restoreHeight = snap?.height || paneHeightsRef.current[ind.paneId] || 160;
+                              if (typeof cc.setPaneOptions === 'function') {
+                                paneHeightsRef.current[ind.paneId] = restoreHeight;
+                                cc.setPaneOptions({ id: ind.paneId, height: restoreHeight, dragEnabled: true });
+                              }
                             }
                           }
-                          setActiveIndicators(prev => prev.map(x => x.id === ind.id ? { ...x, visible: newVis } : x));
+                          setActiveIndicators(prev => prev.map(x => (
+                            (ind.id ? x.id === ind.id : (x.paneId === ind.paneId && x.name === ind.name))
+                              ? { ...x, visible: newVis }
+                              : x
+                          )));
+                          emitIndicatorSync({
+                            kind: 'visibility',
+                            name: ind.name,
+                            paneId: ind.paneId === 'candle_pane' ? 'candle_pane' : 'sub',
+                            occurrence: occIdx,
+                            visible: newVis,
+                          });
                         }
                       }}
                       style={{
@@ -11527,7 +14351,7 @@ export default function TickerPenProWidget({
                         width: '18px',
                         height: '18px',
                         cursor: 'pointer',
-                        color: ind.visible ? '#868993' : '#646569',
+                        color: ind.visible ? (isLightChromeMode ? '#5d606b' : '#868993') : (isLightChromeMode ? '#9aa0a6' : '#646569'),
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
@@ -11535,8 +14359,8 @@ export default function TickerPenProWidget({
                         transition: 'color 0.12s'
                       }}
                       title={ind.visible ? "Hide" : "Show"}
-                      onMouseEnter={(e) => { e.currentTarget.style.color = '#ffffff'; }}
-                      onMouseLeave={(e) => { e.currentTarget.style.color = ind.visible ? '#868993' : '#646569'; }}
+                      onMouseEnter={(e) => { e.currentTarget.style.color = isLightChromeMode ? '#131722' : '#ffffff'; }}
+                      onMouseLeave={(e) => { e.currentTarget.style.color = ind.visible ? (isLightChromeMode ? '#5d606b' : '#868993') : (isLightChromeMode ? '#9aa0a6' : '#646569'); }}
                     >
                       {ind.visible ? (
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ pointerEvents: 'none', display: 'block' }}>
@@ -11556,23 +14380,64 @@ export default function TickerPenProWidget({
                       onClick={(e) => {
                         e.stopPropagation();
                         const cc = getCoreChart();
-                        if (cc) {
+                        const snapKey = ind.id || `${ind.paneId}::${ind.name}`;
+                        const hiddenSnap = hiddenIndicatorsRef.current.get(snapKey);
+                        const getNativeTarget = () => {
+                          const native = cc?.getIndicators?.({ paneId: ind.paneId });
+                          const found = Array.isArray(native)
+                            ? (native.find((item: any) => item.id === ind.id) || native.find((item: any) => item.name === ind.name) || native[0])
+                            : native;
+                          return found || hiddenSnap;
+                        };
+                        if (ind.name === 'AUTO_FIB_RETRACEMENT') {
+                          const target = getNativeTarget();
+                          const fib = target?.calcParams?.[0] || DEFAULT_AUTO_FIB_SETTINGS;
+                          setSettingsTab('inputs');
+                          setEditingIndicator({ id: ind.id, name: ind.name, paneId: ind.paneId, calcParams: [], colors: [], figures: [], lineStyleObjects: [], fib: { ...DEFAULT_AUTO_FIB_SETTINGS, ...fib, visible: [...(fib.visible || DEFAULT_AUTO_FIB_SETTINGS.visible)], values: [...(fib.values || DEFAULT_AUTO_FIB_SETTINGS.values)], colors: [...(fib.colors || DEFAULT_AUTO_FIB_SETTINGS.colors)] } });
+                          return;
+                        }
+                        if (ind.name === 'SUPPORT_RESISTANCE_CHANNELS') {
+                          const target = getNativeTarget();
+                          const sr = target?.calcParams?.[0] || DEFAULT_SR_SETTINGS;
+                          setSettingsTab('inputs');
+                          setEditingIndicator({ id: ind.id, name: ind.name, paneId: ind.paneId, calcParams: [], colors: [], figures: [], lineStyleObjects: [], sr: { ...DEFAULT_SR_SETTINGS, ...sr } });
+                          return;
+                        }
+                        if (ind.name === 'PIVOTS_STANDARD') {
+                          const target = getNativeTarget();
+                          const pivot = target?.calcParams?.[0] || DEFAULT_PIVOT_SETTINGS;
+                          setSettingsTab('inputs');
+                          setEditingIndicator({ id: ind.id, name: ind.name, paneId: ind.paneId, calcParams: [], colors: [], figures: [], lineStyleObjects: [], pivot: { ...DEFAULT_PIVOT_SETTINGS, ...pivot, colors: [...(pivot.colors || DEFAULT_PIVOT_SETTINGS.colors)], visible: [...(pivot.visible || DEFAULT_PIVOT_SETTINGS.visible)] } });
+                          return;
+                        }
+                        if (cc || hiddenSnap) {
                           try {
-                            const indicators = cc.getIndicators({ paneId: ind.paneId });
-                            const nativeInd = Array.isArray(indicators)
-                              ? (indicators.find((x: any) => x.id === ind.id) || indicators.find((x: any) => x.name === ind.name) || indicators[0])
-                              : indicators;
+                            const nativeInd = getNativeTarget();
                             if (nativeInd) {
                               const calcParams = [...(nativeInd.calcParams || [])];
-                              const figures = [...(nativeInd.figures || [])];
+                              let figures = [...(nativeInd.figures || [])];
 
-                              const chartStyles = cc.getStyles() || {};
+                              const chartStyles = cc?.getStyles() || {};
                               const defaultIndicatorStyles = chartStyles.indicator || {};
                               const indStyles = nativeInd.styles || {};
 
                               const lineStyles = indStyles.lines || defaultIndicatorStyles.lines || [];
                               const barStyles = indStyles.bars || defaultIndicatorStyles.bars || [];
                               const circleStyles = indStyles.circles || defaultIndicatorStyles.circles || [];
+
+                              if (ind.name === 'VOL OVERLAY' && figures.length === 0) {
+                                figures = [
+                                  { key: 'up', title: 'Up Volume: ', type: 'bar' },
+                                  { key: 'down', title: 'Down Volume: ', type: 'bar' }
+                                ];
+                              }
+                              if (ind.name === 'VOL_DELTA_OVERLAY' && figures.length === 0) {
+                                figures = [
+                                  { key: 'posDelta', title: 'Positive Delta / Buy: ', type: 'bar' },
+                                  { key: 'negDelta', title: 'Negative Delta / Sell: ', type: 'bar' },
+                                  { key: 'volMa', title: 'Volume MA: ', type: 'line' }
+                                ];
+                              }
 
                               let lineIdx = 0;
                               let barIdx = 0;
@@ -11582,15 +14447,26 @@ export default function TickerPenProWidget({
                               const colors = figures.map((fig: any) => {
                                 const fType = fig.type || 'line';
                                 if (fType === 'line') {
-                                  const styleObj = { ...(lineStyles[lineIdx % lineStyles.length] || {}) };
+                                  const defaultLineColor = ind.name === 'VOL_DELTA_OVERLAY' ? '#ff9800' : '#2979ff';
+                                  const rawLineStyle = ind.name === 'VOL_DELTA_OVERLAY'
+                                    ? (indStyles.lines?.[lineIdx] || { color: defaultLineColor })
+                                    : (lineStyles[lineIdx % lineStyles.length] || {});
+                                  const styleObj = { ...rawLineStyle };
                                   lineStyleObjects.push({ type: 'line', index: lineIdx, original: styleObj });
                                   lineIdx++;
-                                  return styleObj.color || '#2979ff';
+                                  return styleObj.color || defaultLineColor;
                                 } else if (fType === 'bar') {
-                                  const styleObj = { ...(barStyles[barIdx % barStyles.length] || {}) };
+                                  const isCustomVolOverlay = ind.name === 'VOL OVERLAY' || ind.name === 'VOL_DELTA_OVERLAY';
+                                  const defaultBarColor = isCustomVolOverlay
+                                    ? (barIdx === 0 ? 'rgba(38, 166, 154, 1)' : 'rgba(239, 83, 80, 1)')
+                                    : '#2979ff';
+                                  const rawBarStyle = isCustomVolOverlay
+                                    ? (indStyles.bars?.[barIdx] || { color: defaultBarColor })
+                                    : (barStyles[barIdx % barStyles.length] || {});
+                                  const styleObj = { ...rawBarStyle };
                                   lineStyleObjects.push({ type: 'bar', index: barIdx, original: styleObj });
                                   barIdx++;
-                                  return styleObj.color || '#2979ff';
+                                  return styleObj.color || defaultBarColor;
                                 } else if (fType === 'circle') {
                                   const styleObj = { ...(circleStyles[circleIdx % circleStyles.length] || {}) };
                                   lineStyleObjects.push({ type: 'circle', index: circleIdx, original: styleObj });
@@ -11602,7 +14478,7 @@ export default function TickerPenProWidget({
 
                               setSettingsTab('inputs');
                               setEditingIndicator({
-                                id: ind.id,
+                                id: ind.id || nativeInd.id,
                                 name: ind.name,
                                 paneId: ind.paneId,
                                 calcParams,
@@ -11623,7 +14499,7 @@ export default function TickerPenProWidget({
                         width: '18px',
                         height: '18px',
                         cursor: 'pointer',
-                        color: '#868993',
+                        color: isLightChromeMode ? '#5d606b' : '#868993',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
@@ -11631,8 +14507,8 @@ export default function TickerPenProWidget({
                         transition: 'color 0.12s'
                       }}
                       title="Settings"
-                      onMouseEnter={(e) => { e.currentTarget.style.color = '#ffffff'; }}
-                      onMouseLeave={(e) => { e.currentTarget.style.color = '#868993'; }}
+                      onMouseEnter={(e) => { e.currentTarget.style.color = isLightChromeMode ? '#131722' : '#ffffff'; }}
+                      onMouseLeave={(e) => { e.currentTarget.style.color = isLightChromeMode ? '#5d606b' : '#868993'; }}
                     >
                       {(() => {
                         const SettingIcon = sidebarIcons['settingBtn'];
@@ -11647,15 +14523,79 @@ export default function TickerPenProWidget({
                       })()}
                     </button>
 
+                    {/* Add Alert on Indicator */}
+                    <button
+                      type="button"
+                      data-testid="indicator-add-alert-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const cc = getCoreChart();
+                        const nativeList = cc?.getIndicators?.({ paneId: ind.paneId });
+                        const nativeInd = Array.isArray(nativeList)
+                          ? (nativeList.find((x: any) => x.id === ind.id) || nativeList.find((x: any) => x.name === ind.name) || nativeList[0])
+                          : nativeList;
+                        const figs = Array.isArray(nativeInd?.figures)
+                          ? nativeInd.figures.filter((f: any) => f && typeof f.key === 'string' && !f.key.startsWith('__footprintScale') && !f.key.startsWith('__orderflowScale'))
+                          : [];
+                        const primaryFig = figs[0] || { key: ind.name.toLowerCase(), title: ind.name };
+                        const secondaryFig = figs[1];
+                        const indRef: AlertIndicatorRef = {
+                          indicatorId: nativeInd?.id || ind.id,
+                          indicatorName: ind.name,
+                          paneId: ind.paneId || 'candle_pane',
+                          label: getLegacyHeading(ind.name),
+                          figureKey: primaryFig.key,
+                          figureTitle: String(primaryFig.title || primaryFig.key).replace(/[:：\s]+$/, '') || primaryFig.key,
+                          compareTo: 'value',
+                          ...(secondaryFig
+                            ? {
+                                secondaryFigureKey: secondaryFig.key,
+                                secondaryFigureTitle: String(secondaryFig.title || secondaryFig.key).replace(/[:：\s]+$/, '') || secondaryFig.key,
+                              }
+                            : {}),
+                        };
+                        window.dispatchEvent(new CustomEvent('open-create-alert', { detail: { indicator: indRef } }));
+                      }}
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        padding: 0,
+                        width: '18px',
+                        height: '18px',
+                        cursor: 'pointer',
+                        color: isLightChromeMode ? '#5d606b' : '#868993',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        borderRadius: '3px',
+                        transition: 'color 0.12s'
+                      }}
+                      title="Create Alert on Indicator"
+                      onMouseEnter={(e) => { e.currentTarget.style.color = '#2962ff'; }}
+                      onMouseLeave={(e) => { e.currentTarget.style.color = isLightChromeMode ? '#5d606b' : '#868993'; }}
+                    >
+                      <AlarmClockPlus size={13} />
+                    </button>
+
                     {/* Delete Icon */}
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
                         const cc = getCoreChart();
                         if (cc) {
-                          hiddenIndicatorsRef.current.delete(`${ind.paneId}-${ind.name}`);
-                          cc.removeIndicator({ paneId: ind.paneId, id: ind.id, name: ind.name });
-                          setActiveIndicators(prev => prev.filter(x => x.id !== ind.id));
+                          const occIdx = getStudyOccurrence(cc, ind.name, ind.paneId, ind.id);
+                          const snapKey = ind.id || `${ind.paneId}::${ind.name}`;
+                          hiddenIndicatorsRef.current.delete(snapKey);
+                          cc.removeIndicator(ind.id ? { id: ind.id, paneId: ind.paneId } : { paneId: ind.paneId, name: ind.name });
+                          setActiveIndicators(prev => prev.filter(x => (
+                            ind.id ? x.id !== ind.id : !(x.paneId === ind.paneId && x.name === ind.name)
+                          )));
+                          emitIndicatorSync({
+                            kind: 'remove',
+                            name: ind.name,
+                            paneId: ind.paneId === 'candle_pane' ? 'candle_pane' : 'sub',
+                            occurrence: occIdx,
+                          });
                         }
                       }}
                       style={{
@@ -11665,7 +14605,7 @@ export default function TickerPenProWidget({
                         width: '18px',
                         height: '18px',
                         cursor: 'pointer',
-                        color: '#868993',
+                        color: isLightChromeMode ? '#5d606b' : '#868993',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
@@ -11674,7 +14614,7 @@ export default function TickerPenProWidget({
                       }}
                       title="Delete"
                       onMouseEnter={(e) => { e.currentTarget.style.color = '#f23645'; }}
-                      onMouseLeave={(e) => { e.currentTarget.style.color = '#868993'; }}
+                      onMouseLeave={(e) => { e.currentTarget.style.color = isLightChromeMode ? '#5d606b' : '#868993'; }}
                     >
                       {(() => {
                         const DeleteIcon = sidebarIcons['deleteBtn'];
@@ -11693,7 +14633,7 @@ export default function TickerPenProWidget({
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', width: '100%' }}>
                     {values.length > 0 ? (
                       values.map((vItem: any, vIdx: number) => {
-                        const displayLabel = vItem.label ? vItem.label.replace(/[:：\s]+$/, '') : '';
+                        const displayLabel = vItem.label ? vItem.label.replace(/[:ï¼š\s]+$/, '') : '';
                         return (
                           <span key={vIdx} style={{ fontSize: '12px', fontWeight: 500, color: vItem.color, whiteSpace: 'nowrap' }}>
                             {displayLabel ? `${displayLabel}: ` : ''}{vItem.value}
@@ -11701,7 +14641,9 @@ export default function TickerPenProWidget({
                         );
                       })
                     ) : (
-                      <span style={{ color: '#868993', fontSize: '11px', fontStyle: 'italic' }}>No data</span>
+                      <span style={{ color: ind.visible ? (isLightChromeMode ? '#5d606b' : '#b2b5be') : '#868993', fontSize: '11.5px', fontWeight: 500, whiteSpace: 'nowrap' }}>
+                        {ind.visible ? getLegacyHeading(ind.name) : `${getLegacyHeading(ind.name)} · Hidden`}
+                      </span>
                     )}
                   </div>
                 </div>
@@ -11715,6 +14657,10 @@ export default function TickerPenProWidget({
 
   // Synchronize active chart instance and widget globally whenever selection status changes
   useEffect(() => {
+    if (!isActive) {
+      closeChartTypeMenuRef.current?.();
+      return;
+    }
     if (isActive && chartInstanceRef.current && containerRef.current) {
       let myCoreChart: any = null;
       for (const coreChart of globalCoreCharts) {
@@ -11729,11 +14675,22 @@ export default function TickerPenProWidget({
       if (myCoreChart) {
         myCoreChart.__zoom_history_stack__ = zoomHistoryRef.current;
         (window as any).__active_chart_instance__ = myCoreChart;
-        if (typeof myCoreChart.resize === 'function') {
+        const w = containerRef.current.clientWidth;
+        const h = containerRef.current.clientHeight;
+        if (
+          typeof myCoreChart.resize === 'function' &&
+          w > 0 &&
+          h > 0 &&
+          (myCoreChart.__last_layout_w__ !== w || myCoreChart.__last_layout_h__ !== h)
+        ) {
+          myCoreChart.__last_layout_w__ = w;
+          myCoreChart.__last_layout_h__ = h;
           myCoreChart.resize();
         }
       }
       (window as any).__active_chart_widget__ = chartInstanceRef.current;
+      (window as any).__active_chart_idx__ = idx;
+      (window as any).__active_chart_type__ = chartTypeRef.current;
       // Expose this widget's zoom history to the bridge (like undo/redo per layout)
       (window as any).__active_zoom_stack__ = zoomHistoryRef.current;
       // Notify SideToolPanel to update zoom count badge for this panel's zoom history
@@ -11750,7 +14707,7 @@ export default function TickerPenProWidget({
         }
       } catch (e) { }
     }
-  }, [isActive]);
+  }, [isActive, idx]);
 
   // Manage chart interactions: sync active chart and maintain active cursor mode
   useEffect(() => {
@@ -11766,12 +14723,27 @@ export default function TickerPenProWidget({
       return 'crosshair';
     };
 
+    const syncIdleCursor = () => {
+      if (document.body.classList.contains('chart-panning')) return;
+      const hoverInfo = coreChartRef.current?._chartStore?.getHoverOverlayInfo?.();
+      if (hoverInfo && hoverInfo.overlay) return;
+      const cur = getEffectiveCursor();
+      getCanvases().forEach((canvas) => {
+        const el = canvas as HTMLElement;
+        if (el.style.cursor !== cur) {
+          el.style.setProperty('cursor', cur, 'important');
+        }
+      });
+    };
+
     const handleMouseDown = (_e: MouseEvent) => {
       const activeCoreChart = coreChartRef.current;
       if (activeCoreChart) {
         activeCoreChart.__zoom_history_stack__ = zoomHistoryRef.current;
         (window as any).__active_chart_instance__ = activeCoreChart;
         (window as any).__active_chart_widget__ = chartInstanceRef.current;
+        (window as any).__active_chart_idx__ = idx;
+        (window as any).__active_chart_type__ = chartTypeRef.current;
         (window as any).__active_zoom_stack__ = zoomHistoryRef.current;
         window.dispatchEvent(new CustomEvent('zoom-history-change', { detail: zoomHistoryRef.current.length }));
 
@@ -11786,33 +14758,14 @@ export default function TickerPenProWidget({
           }
         } catch (err) { }
       }
-      const cur = getEffectiveCursor();
-      getCanvases().forEach(canvas => {
-        (canvas as HTMLElement).style.setProperty('cursor', cur, 'important');
-      });
+      syncIdleCursor();
     };
 
-    const handleMouseUp = () => {
-      const cur = getEffectiveCursor();
-      getCanvases().forEach(canvas => {
-        (canvas as HTMLElement).style.setProperty('cursor', cur, 'important');
-      });
-    };
-
-    const handleMouseEnter = () => {
-      const cur = getEffectiveCursor();
-      getCanvases().forEach(canvas => {
-        (canvas as HTMLElement).style.setProperty('cursor', cur, 'important');
-      });
-    };
+    const handleMouseUp = () => syncIdleCursor();
+    const handleMouseEnter = () => syncIdleCursor();
 
     // Apply the effective cursor initially and on dependencies update
-    const timer = setTimeout(() => {
-      const cur = getEffectiveCursor();
-      getCanvases().forEach(canvas => {
-        (canvas as HTMLElement).style.setProperty('cursor', cur, 'important');
-      });
-    }, 150);
+    const timer = setTimeout(syncIdleCursor, 150);
 
     container.addEventListener('mousedown', handleMouseDown, { capture: true });
     container.addEventListener('mouseup', handleMouseUp, { capture: true });
@@ -11826,7 +14779,7 @@ export default function TickerPenProWidget({
       container.removeEventListener('mouseleave', handleMouseUp, { capture: true });
       container.removeEventListener('mouseenter', handleMouseEnter, { capture: true });
     };
-  }, [styles?.crosshairShow, customCursorMode]);
+  }, [styles?.crosshairShow, customCursorMode, idx]);
 
   // Update the layout button trigger icon reactively when the layout changes
   useEffect(() => {
@@ -11838,32 +14791,6 @@ export default function TickerPenProWidget({
     layoutButtons.forEach(button => {
       button.innerHTML = getLayoutIcon(layout || '1');
       button.setAttribute('data-current-layout', layout || '1');
-    });
-
-    // Update selected state of option items inside all layout dropdown menus page-wide
-    const dropdownMenus = document.querySelectorAll('.custom-layout-dropdown-menu');
-    dropdownMenus.forEach(dropdownMenu => {
-      dropdownMenu.setAttribute('data-current-layout', layout || '1');
-      const isLight = document.documentElement.getAttribute('data-chrome-theme') === 'light';
-      const defaultLineColor = isLight ? '#50535e' : '#434651';
-      const defaultCellBorder = isLight ? '#50535e' : '#868993';
-
-      const optionItems = dropdownMenu.querySelectorAll('[data-layout-key]');
-      optionItems.forEach(item => {
-        const optionItem = item as HTMLElement;
-        const layKey = optionItem.getAttribute('data-layout-key');
-        const isSelected = (layout || '1') === layKey;
-        optionItem.classList.toggle('selected', isSelected);
-        optionItem.style.borderColor = isSelected ? '#2962ff' : defaultLineColor;
-        optionItem.style.backgroundColor = isSelected ? (isLight ? 'rgba(41, 98, 255, 0.12)' : 'rgba(41, 98, 255, 0.15)') : 'transparent';
-
-        const cells = optionItem.querySelectorAll('.layout-cell');
-        cells.forEach(cell => {
-          const cellElement = cell as HTMLElement;
-          cellElement.style.borderColor = isSelected ? '#2962ff' : defaultCellBorder;
-          cellElement.style.backgroundColor = isSelected ? '#2962ff' : 'transparent';
-        });
-      });
     });
 
   }, [layout]);
@@ -11945,6 +14872,7 @@ export default function TickerPenProWidget({
     if (!isActive) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isShortcutRecording()) return;
       if (e.key === '/' || e.keyCode === 191) {
         const activeEl = document.activeElement;
         const isInput = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.hasAttribute('contenteditable'));
@@ -12054,6 +14982,7 @@ export default function TickerPenProWidget({
     if (!timeScaleStore) return;
 
     try {
+      (coreChart as any).__cancel_wheel_zoom__?.();
       if (navZoomRafRef.current !== null) {
         cancelAnimationFrame(navZoomRafRef.current);
         navZoomRafRef.current = null;
@@ -12135,25 +15064,47 @@ export default function TickerPenProWidget({
     performRightToLeftZoom(coreChart, false);
   };
 
+  const resetScaleRef = useRef<(() => void) | null>(null);
   const resetScale = () => {
     const coreChart = getCoreChart();
     if (coreChart) {
       try {
+        (coreChart as any).__cancel_wheel_zoom__?.();
+        if (navZoomRafRef.current !== null) {
+          cancelAnimationFrame(navZoomRafRef.current);
+          navZoomRafRef.current = null;
+        }
         const timeScaleStore = coreChart._chartStore.getTimeScaleStore();
-        coreChart.setBarSpace(6);
-        // Reset barCount to settings margin position
+        const activeType = chartTypeRef.current || getSavedChartType(idx);
         const globalStyles = (typeof window !== 'undefined' ? (window as any).__chart_styles__ : null) || {};
-        const defaultBarCount = globalStyles.marginRight !== undefined ? globalStyles.marginRight : 10;
-        timeScaleStore.setLastBarRightSideDiffBarCount(defaultBarCount);
+        const { barSpace, rightOffsetBars } = getChartTypeViewportDefaults(activeType, globalStyles.marginRight);
+        (coreChart as any).__active_chart_type__ = activeType;
+
+        if (activeType === 'footprint') {
+          invalidateVolumeFootprintAutoRowSize();
+          footprintAutoZoomAppliedRef.current = true;
+        } else {
+          footprintAutoZoomAppliedRef.current = false;
+          previousFootprintBarSpaceRef.current = null;
+          previousFootprintRightOffsetPxRef.current = null;
+        }
+
+        if (typeof timeScaleStore?.setBarSpace === 'function') {
+          timeScaleStore.setBarSpace(barSpace);
+        } else if (typeof coreChart.setBarSpace === 'function') {
+          coreChart.setBarSpace(barSpace);
+        }
+        timeScaleStore.setLastBarRightSideDiffBarCount(rightOffsetBars);
         coreChart.__user_panned_bar_count__ = undefined;
         timeScaleStore._adjustVisibleRange();
-        coreChart.layout({ measureWidth: true, update: true, buildYAxisTick: true, cacheYAxisWidth: true });
+        coreChart.layout({ measureWidth: true, update: true, buildYAxisTick: true, forceBuildYAxisTick: true, cacheYAxisWidth: true });
         resetYAxes();
       } catch (e) {
         console.warn(e);
       }
     }
   };
+  resetScaleRef.current = resetScale;
 
   const zoomIn = () => {
     const coreChart = getCoreChart();
@@ -12205,7 +15156,7 @@ export default function TickerPenProWidget({
     if (styles?.watermarkShowDescription !== false) {
       secondLineParts.push(getAssetName(baseSymbol));
     }
-    if (styles?.watermarkShowReplay !== false) {
+    if (replayStatus === 'active' && styles?.watermarkShowReplay !== false) {
       secondLineParts.push("REPLAY");
     }
 
@@ -12267,7 +15218,7 @@ export default function TickerPenProWidget({
     };
   }, []);
 
-  // ─── Currency Conversion Dropdown ───
+  // â”€â”€â”€ Currency Conversion Dropdown â”€â”€â”€
   const handleCurrencyChange = async (code: string) => {
     setShowCurrencyDropdown(false);
     setSelectedCurrency(code);
@@ -12306,12 +15257,27 @@ export default function TickerPenProWidget({
     }
   };
 
-  // ─── Custom Screenshot Modal & Options ───
-  const showToast = (message: string) => {
-    setToastMessage(message);
-    setTimeout(() => {
-      setToastMessage(null);
-    }, 2500);
+  // â”€â”€â”€ Custom Screenshot Modal & Options â”€â”€â”€
+  const showToast = (message: string, variant?: 'buy' | 'sell' | 'success' | 'error' | 'info') => {
+    const resolvedVariant: 'buy' | 'sell' | 'success' | 'error' | 'info' =
+      variant ??
+      (message.startsWith('Buy ')
+        ? 'buy'
+        : message.startsWith('Sell ')
+          ? 'sell'
+          : message.includes('✓')
+            ? 'success'
+            : message.includes('❌')
+              ? 'error'
+              : 'info');
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToastState({ message, variant: resolvedVariant });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastState(null);
+      toastTimerRef.current = null;
+    }, 2600);
   };
 
   const handleCopyScreenshot = async () => {
@@ -12322,10 +15288,10 @@ export default function TickerPenProWidget({
       await navigator.clipboard.write([
         new ClipboardItem({ 'image/png': blob })
       ]);
-      showToast('✓ Screenshot copied to clipboard!');
+      showToast('Screenshot copied to clipboard!', 'success');
     } catch (err) {
       console.error('Failed to copy to clipboard:', err);
-      showToast('❌ Clipboard copy failed.');
+      showToast('Clipboard copy failed.', 'error');
     }
   };
 
@@ -12338,14 +15304,14 @@ export default function TickerPenProWidget({
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      showToast('✓ Screenshot saved successfully!');
+      showToast('Screenshot saved successfully!', 'success');
     } catch (err) {
       console.error('Failed to save image:', err);
-      showToast('❌ Failed to save screenshot.');
+      showToast('Failed to save screenshot.', 'error');
     }
   };
 
-  // ─── Custom Advanced Symbol Search Modal ───
+  // â”€â”€â”€ Custom Advanced Symbol Search Modal â”€â”€â”€
   const handleSelectSymbol = (selectedSymbol: SymbolInfo) => {
     // Add to recents
     const updated = [
@@ -12362,6 +15328,7 @@ export default function TickerPenProWidget({
     }
     if (chartInstanceRef.current) {
       chartInstanceRef.current.setSymbol(selectedSymbol);
+      window.dispatchEvent(new CustomEvent('refresh-volume-footprint-data'));
       resetYAxes();
     }
     setShowSymbolSearchModal(false);
@@ -12428,27 +15395,30 @@ export default function TickerPenProWidget({
       y: Math.max(10, Math.round(window.innerHeight / 2 - 310))
     };
 
+    if (!portalContainer) return null;
+
     return createPortal(
       <div
         style={{
           position: 'fixed',
           top: 0, left: 0, right: 0, bottom: 0,
-          background: 'rgba(10, 12, 22, 0.4)',
+          background: isLightChromeMode ? 'rgba(19, 23, 34, 0.32)' : 'rgba(10, 12, 22, 0.4)',
           backdropFilter: 'blur(10px)',
-          zIndex: 99999,
+          zIndex: 200000,
           fontFamily: 'var(--font-sans)',
         }}
         onClick={() => setShowSymbolSearchModal(false)}
       >
         <div
+          className="custom-symbol-search-modal"
           style={{
             position: 'fixed',
             left: `${symbolModalPos.x}px`,
             top: `${symbolModalPos.y}px`,
-            background: 'rgba(24, 26, 38, 0.96)',
-            border: '1px solid rgba(255, 255, 255, 0.08)',
+            background: isLightChromeMode ? '#ffffff' : 'rgba(24, 26, 38, 0.96)',
+            border: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255, 255, 255, 0.08)',
             borderRadius: '16px',
-            boxShadow: '0 24px 60px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.05)',
+            boxShadow: isLightChromeMode ? '0 24px 60px rgba(19, 23, 34, 0.16)' : '0 24px 60px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.05)',
             width: '640px',
             maxWidth: '92vw',
             height: '80vh',
@@ -12457,6 +15427,7 @@ export default function TickerPenProWidget({
             display: 'flex',
             flexDirection: 'column',
             overflow: 'hidden',
+            color: isLightChromeMode ? '#131722' : '#d1d4dc',
           }}
           onClick={e => e.stopPropagation()}
         >
@@ -12465,7 +15436,7 @@ export default function TickerPenProWidget({
             onMouseDown={(e) => handleModalHeaderMouseDown('symbolSearchModal', e, 640, 620)}
             style={{
               padding: '20px 20px 12px',
-              borderBottom: '1px solid rgba(255, 255, 255, 0.06)',
+              borderBottom: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255, 255, 255, 0.06)',
               display: 'flex',
               flexDirection: 'column',
               gap: '12px',
@@ -12474,30 +15445,9 @@ export default function TickerPenProWidget({
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ color: '#ffffff', fontSize: '15px', fontWeight: 600 }}>Symbol Search</span>
+              <span style={{ color: isLightChromeMode ? '#131722' : '#ffffff', fontSize: '15px', fontWeight: 600 }}>Symbol Search</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <button
-                  type="button"
-                  onClick={() => setShowMarketConnectionModal(true)}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '5px',
-                    background: 'rgba(41, 98, 255, 0.15)',
-                    border: '1px solid rgba(41, 98, 255, 0.35)',
-                    color: '#2962ff',
-                    padding: '3px 10px',
-                    borderRadius: '5px',
-                    fontSize: '11px',
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                    transition: 'all 0.15s'
-                  }}
-                  title="Configure separate market connections or unified API"
-                >
-                  ⚡ Feeds & Webhooks
-                </button>
-                <span style={{ color: '#929aa5', fontSize: '11px', background: 'rgba(255,255,255,0.05)', padding: '2px 6px', borderRadius: '4px' }}>ESC to Close</span>
+                <span style={{ color: isLightChromeMode ? '#5d606b' : '#929aa5', fontSize: '11px', background: isLightChromeMode ? '#f0f3fa' : 'rgba(255,255,255,0.05)', padding: '2px 6px', borderRadius: '4px' }}>ESC to Close</span>
               </div>
             </div>
 
@@ -12507,7 +15457,7 @@ export default function TickerPenProWidget({
                 height="18"
                 viewBox="0 0 24 24"
                 fill="none"
-                stroke="#929aa5"
+                stroke={isLightChromeMode ? '#5d606b' : '#929aa5'}
                 strokeWidth="2.5"
                 strokeLinecap="round"
                 strokeLinejoin="round"
@@ -12528,18 +15478,18 @@ export default function TickerPenProWidget({
                 onKeyDown={handleKeyDown}
                 style={{
                   width: '100%',
-                  background: 'rgba(255, 255, 255, 0.04)',
-                  border: '1px solid rgba(255, 255, 255, 0.08)',
+                  background: isLightChromeMode ? '#f0f3fa' : 'rgba(255, 255, 255, 0.04)',
+                  border: isLightChromeMode ? '1px solid #d1d4dc' : '1px solid rgba(255, 255, 255, 0.08)',
                   borderRadius: '10px',
                   padding: '12px 16px 12px 40px',
-                  color: '#ffffff',
+                  color: isLightChromeMode ? '#131722' : '#ffffff',
                   fontSize: '14px',
                   outline: 'none',
                   transition: 'all 0.15s',
                   boxSizing: 'border-box',
                 }}
                 onFocus={e => e.target.style.borderColor = 'rgba(33, 150, 243, 0.5)'}
-                onBlur={e => e.target.style.borderColor = 'rgba(255, 255, 255, 0.08)'}
+                onBlur={e => e.target.style.borderColor = isLightChromeMode ? '#d1d4dc' : 'rgba(255, 255, 255, 0.08)'}
               />
               {symbolSearchQuery && (
                 <button
@@ -12549,7 +15499,7 @@ export default function TickerPenProWidget({
                     right: '12px',
                     background: 'transparent',
                     border: 'none',
-                    color: '#929aa5',
+                    color: isLightChromeMode ? '#5d606b' : '#929aa5',
                     fontSize: '18px',
                     cursor: 'pointer',
                     padding: '0',
@@ -12570,8 +15520,8 @@ export default function TickerPenProWidget({
               alignItems: 'center',
               gap: '6px',
               padding: '8px 20px',
-              background: 'rgba(0,0,0,0.1)',
-              borderBottom: '1px solid rgba(255, 255, 255, 0.04)',
+              background: isLightChromeMode ? '#f8f9fd' : 'rgba(0,0,0,0.1)',
+              borderBottom: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255, 255, 255, 0.04)',
             }}
           >
             {(['ALL', 'CRYPTO', 'FOREX', 'STOCK', 'COMMODITY', 'INDICES'] as const).map(tab => {
@@ -12587,7 +15537,7 @@ export default function TickerPenProWidget({
                     background: active ? 'rgba(33, 150, 243, 0.12)' : 'transparent',
                     border: 'none',
                     borderRadius: '6px',
-                    color: active ? '#2196F3' : '#929aa5',
+                    color: active ? '#2196F3' : (isLightChromeMode ? '#5d606b' : '#929aa5'),
                     padding: '6px 12px',
                     fontSize: '12px',
                     fontWeight: 600,
@@ -12599,27 +15549,6 @@ export default function TickerPenProWidget({
                 </button>
               );
             })}
-            <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center' }}>
-              <button
-                type="button"
-                onClick={() => setShowMarketConnectionModal(true)}
-                style={{
-                  background: 'rgba(255,255,255,0.04)',
-                  border: '1px solid rgba(255,255,255,0.08)',
-                  borderRadius: '6px',
-                  padding: '4px 10px',
-                  fontSize: '11px',
-                  color: '#929aa5',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px'
-                }}
-              >
-                <span>{marketDatafeedManager.getMode() === 'separate' ? '⚡ Separate Feeds' : '🌐 Unified Gateway'}</span>
-                <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: '#089981' }} />
-              </button>
-            </div>
           </div>
 
           {/* Search Result List */}
@@ -12638,7 +15567,7 @@ export default function TickerPenProWidget({
                   alignItems: 'center',
                   justifyContent: 'center',
                   height: '100%',
-                  color: '#929aa5',
+                  color: isLightChromeMode ? '#5d606b' : '#929aa5',
                   gap: '12px',
                   padding: '40px',
                   textAlign: 'center',
@@ -12664,7 +15593,7 @@ export default function TickerPenProWidget({
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       padding: '10px 20px',
-                      background: isSelected ? 'rgba(255, 255, 255, 0.05)' : 'transparent',
+                      background: isSelected ? (isLightChromeMode ? '#f0f3fa' : 'rgba(255, 255, 255, 0.05)') : 'transparent',
                       cursor: 'pointer',
                       transition: 'background 0.1s',
                       borderLeft: isSelected ? '3px solid #2196F3' : '3px solid transparent',
@@ -12694,31 +15623,31 @@ export default function TickerPenProWidget({
                             width: '28px',
                             height: '28px',
                             borderRadius: '50%',
-                            background: 'rgba(255,255,255,0.04)',
+                            background: isLightChromeMode ? '#f0f3fa' : 'rgba(255,255,255,0.04)',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
                             overflow: 'hidden',
-                            border: '1px solid rgba(255,255,255,0.08)',
+                            border: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255,255,255,0.08)',
                             boxSizing: 'border-box',
                             flexShrink: 0
                           }}
                         >
-                          <span style={{ fontSize: '9px', fontWeight: 600, color: '#929aa5', textTransform: 'uppercase' }}>
+                          <span style={{ fontSize: '9px', fontWeight: 600, color: isLightChromeMode ? '#5d606b' : '#929aa5', textTransform: 'uppercase' }}>
                             {item.ticker.slice(0, 2)}
                           </span>
                         </div>
                       )}
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <span style={{ color: isCurrentActive ? '#2196F3' : '#ffffff', fontSize: '13px', fontWeight: 600 }}>
+                          <span style={{ color: isCurrentActive ? '#2196F3' : (isLightChromeMode ? '#131722' : '#ffffff'), fontSize: '13px', fontWeight: 600 }}>
                             {item.ticker}
                           </span>
                           {isCurrentActive && (
                             <span style={{ color: '#2196F3', fontSize: '10px', background: 'rgba(33, 150, 243, 0.12)', padding: '1px 4px', borderRadius: '4px', fontWeight: 500 }}>Active</span>
                           )}
                         </div>
-                        <span style={{ color: '#929aa5', fontSize: '11px' }}>
+                        <span style={{ color: isLightChromeMode ? '#5d606b' : '#929aa5', fontSize: '11px' }}>
                           {item.name || item.shortName}
                         </span>
                       </div>
@@ -12730,9 +15659,9 @@ export default function TickerPenProWidget({
                         style={{
                           fontSize: '9px',
                           fontWeight: 700,
-                          color: '#ffb11a',
-                          background: 'rgba(255, 177, 26, 0.08)',
-                          border: '1px solid rgba(255, 177, 26, 0.15)',
+                          color: isLightChromeMode ? '#c67c00' : '#ffb11a',
+                          background: 'rgba(255, 177, 26, 0.1)',
+                          border: '1px solid rgba(255, 177, 26, 0.2)',
                           padding: '2px 6px',
                           borderRadius: '4px',
                           letterSpacing: '0.05em',
@@ -12764,12 +15693,12 @@ export default function TickerPenProWidget({
           </div>
         </div>
       </div>,
-      document.body
+      portalContainer
     );
   };
 
   const renderScreenshotModal = () => {
-    if (!showScreenshotModal || !screenshotUrl) return null;
+    if (!showScreenshotModal || !screenshotUrl || !portalContainer) return null;
 
     const screenshotModalPos = modalPosMap['screenshotModal'] || {
       x: Math.max(10, Math.round(window.innerWidth / 2 - 390)),
@@ -12781,27 +15710,31 @@ export default function TickerPenProWidget({
         style={{
           position: 'fixed',
           top: 0, left: 0, right: 0, bottom: 0,
-          background: 'rgba(10, 12, 22, 0.4)',
+          background: isLightChromeMode ? 'rgba(19, 23, 34, 0.32)' : 'rgba(10, 12, 22, 0.4)',
           backdropFilter: 'blur(10px)',
-          zIndex: 99999,
+          zIndex: 200000,
           fontFamily: 'var(--font-sans)',
         }}
+        onClick={() => setShowScreenshotModal(false)}
       >
         <div
+          className="custom-screenshot-modal"
+          onClick={e => e.stopPropagation()}
           style={{
             position: 'fixed',
             left: `${screenshotModalPos.x}px`,
             top: `${screenshotModalPos.y}px`,
-            background: 'rgba(24, 26, 38, 0.96)',
-            border: '1px solid rgba(255, 255, 255, 0.08)',
+            background: isLightChromeMode ? '#ffffff' : 'rgba(24, 26, 38, 0.96)',
+            border: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255, 255, 255, 0.08)',
             borderRadius: '16px',
-            boxShadow: '0 24px 60px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.05)',
+            boxShadow: isLightChromeMode ? '0 24px 60px rgba(19, 23, 34, 0.16)' : '0 24px 60px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.05)',
             width: '780px',
             maxWidth: '92vw',
             padding: '20px',
             display: 'flex',
             flexDirection: 'column',
             gap: '16px',
+            color: isLightChromeMode ? '#131722' : '#d1d4dc',
           }}
         >
           {/* Header */}
@@ -12810,10 +15743,10 @@ export default function TickerPenProWidget({
             style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'move', userSelect: 'none' }}
           >
             <div>
-              <h3 style={{ margin: 0, color: '#ffffff', fontSize: '16px', fontWeight: 600, letterSpacing: '-0.01em' }}>
+              <h3 style={{ margin: 0, color: isLightChromeMode ? '#131722' : '#ffffff', fontSize: '16px', fontWeight: 600, letterSpacing: '-0.01em' }}>
                 Chart Screenshot Captured
               </h3>
-              <p style={{ margin: '2px 0 0', color: '#929aa5', fontSize: '11px' }}>
+              <p style={{ margin: '2px 0 0', color: isLightChromeMode ? '#5d606b' : '#929aa5', fontSize: '11px' }}>
                 Ultra high-quality export ({symbol.toUpperCase()})
               </p>
             </div>
@@ -12822,7 +15755,7 @@ export default function TickerPenProWidget({
               style={{
                 background: 'transparent',
                 border: 'none',
-                color: '#929aa5',
+                color: isLightChromeMode ? '#5d606b' : '#929aa5',
                 cursor: 'pointer',
                 padding: '4px',
                 borderRadius: '6px',
@@ -12832,12 +15765,12 @@ export default function TickerPenProWidget({
                 transition: 'all 0.15s',
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
-                e.currentTarget.style.color = '#ffffff';
+                e.currentTarget.style.backgroundColor = isLightChromeMode ? '#ebedf2' : 'rgba(255, 255, 255, 0.05)';
+                e.currentTarget.style.color = isLightChromeMode ? '#131722' : '#ffffff';
               }}
               onMouseLeave={(e) => {
                 e.currentTarget.style.backgroundColor = 'transparent';
-                e.currentTarget.style.color = '#929aa5';
+                e.currentTarget.style.color = isLightChromeMode ? '#5d606b' : '#929aa5';
               }}
             >
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
@@ -12850,8 +15783,8 @@ export default function TickerPenProWidget({
           {/* Image Container / Preview */}
           <div
             style={{
-              background: '#0d0e15',
-              border: '1px solid rgba(255, 255, 255, 0.05)',
+              background: isLightChromeMode ? '#f0f3fa' : '#0d0e15',
+              border: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255, 255, 255, 0.05)',
               borderRadius: '12px',
               overflow: 'hidden',
               display: 'flex',
@@ -12860,7 +15793,7 @@ export default function TickerPenProWidget({
               maxHeight: '44vh',
               padding: '12px',
               boxSizing: 'border-box',
-              boxShadow: 'inset 0 0 20px rgba(0,0,0,0.6)',
+              boxShadow: isLightChromeMode ? 'inset 0 0 12px rgba(19, 23, 34, 0.06)' : 'inset 0 0 20px rgba(0,0,0,0.6)',
               position: 'relative',
             }}
           >
@@ -12884,9 +15817,9 @@ export default function TickerPenProWidget({
               onClick={() => setShowScreenshotModal(false)}
               style={{
                 background: 'transparent',
-                border: '1px solid rgba(255, 255, 255, 0.12)',
+                border: isLightChromeMode ? '1px solid #d1d4dc' : '1px solid rgba(255, 255, 255, 0.12)',
                 borderRadius: '8px',
-                color: '#d1d4dc',
+                color: isLightChromeMode ? '#131722' : '#d1d4dc',
                 padding: '10px 20px',
                 fontSize: '13px',
                 fontWeight: 600,
@@ -12894,12 +15827,12 @@ export default function TickerPenProWidget({
                 transition: 'all 0.15s',
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
-                e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.25)';
+                e.currentTarget.style.backgroundColor = isLightChromeMode ? '#ebedf2' : 'rgba(255, 255, 255, 0.05)';
+                e.currentTarget.style.borderColor = isLightChromeMode ? '#b2b5be' : 'rgba(255, 255, 255, 0.25)';
               }}
               onMouseLeave={(e) => {
                 e.currentTarget.style.backgroundColor = 'transparent';
-                e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.12)';
+                e.currentTarget.style.borderColor = isLightChromeMode ? '#d1d4dc' : 'rgba(255, 255, 255, 0.12)';
               }}
             >
               Cancel
@@ -12908,10 +15841,10 @@ export default function TickerPenProWidget({
             <button
               onClick={handleCopyScreenshot}
               style={{
-                background: 'rgba(255, 255, 255, 0.06)',
-                border: '1px solid rgba(255, 255, 255, 0.08)',
+                background: isLightChromeMode ? '#f0f3fa' : 'rgba(255, 255, 255, 0.06)',
+                border: isLightChromeMode ? '1px solid #d1d4dc' : '1px solid rgba(255, 255, 255, 0.08)',
                 borderRadius: '8px',
-                color: '#ffffff',
+                color: isLightChromeMode ? '#131722' : '#ffffff',
                 padding: '10px 20px',
                 fontSize: '13px',
                 fontWeight: 600,
@@ -12922,10 +15855,10 @@ export default function TickerPenProWidget({
                 transition: 'all 0.15s',
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.12)';
+                e.currentTarget.style.backgroundColor = isLightChromeMode ? '#e2e7f0' : 'rgba(255, 255, 255, 0.12)';
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.06)';
+                e.currentTarget.style.backgroundColor = isLightChromeMode ? '#f0f3fa' : 'rgba(255, 255, 255, 0.06)';
               }}
             >
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -12971,37 +15904,81 @@ export default function TickerPenProWidget({
           </div>
         </div>
       </div>,
-      document.body
+      portalContainer
     );
   };
 
   const renderToast = () => {
-    if (!toastMessage) return null;
-    return (
+    if (!toastState || !portalContainer) return null;
+    const accentColor =
+      toastState.variant === 'buy' || toastState.variant === 'success'
+        ? '#089981'
+        : toastState.variant === 'sell' || toastState.variant === 'error'
+          ? '#f23645'
+          : '#2962ff';
+
+    return createPortal(
       <div
+        className="tv-order-toast"
+        data-toast-variant={toastState.variant}
         style={{
           position: 'fixed',
-          top: '24px',
+          top: '48px',
           left: '50%',
           transform: 'translateX(-50%)',
-          background: 'rgba(28, 30, 43, 0.95)',
-          backdropFilter: 'blur(10px)',
-          border: '1px solid rgba(255,255,255,0.08)',
-          borderRadius: '10px',
-          padding: '12px 24px',
-          color: '#ffffff',
-          fontSize: '13px',
+          backdropFilter: 'blur(12px)',
+          border: `1px solid ${accentColor}55`,
+          borderLeft: `3px solid ${accentColor}`,
+          borderRadius: '8px',
+          padding: '8px 12px',
+          fontSize: '12.5px',
           fontWeight: 600,
-          boxShadow: '0 12px 32px rgba(0,0,0,0.5)',
+          fontFamily: 'var(--font-sans, Rubik, sans-serif)',
+          boxShadow: '0 10px 28px rgba(0,0,0,0.45)',
           zIndex: 999999,
           display: 'flex',
           alignItems: 'center',
-          gap: '8px',
-          animation: 'toastSlideIn 0.3s cubic-bezier(0.16, 1, 0.3, 1)',
+          gap: '9px',
+          animation: 'toastSlideIn 0.25s cubic-bezier(0.16, 1, 0.3, 1)',
         }}
       >
-        <span>{toastMessage}</span>
-      </div>
+        <span
+          style={{
+            width: '7px',
+            height: '7px',
+            borderRadius: '9999px',
+            backgroundColor: accentColor,
+            boxShadow: `0 0 8px ${accentColor}`,
+            flexShrink: 0,
+          }}
+        />
+        <span style={{ fontVariantNumeric: 'tabular-nums' }}>{toastState.message}</span>
+        <button
+          type="button"
+          title="Dismiss notification"
+          onClick={() => setToastState(null)}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            width: '18px',
+            height: '18px',
+            marginLeft: '2px',
+            borderRadius: '4px',
+            border: 'none',
+            background: 'transparent',
+            color: 'inherit',
+            opacity: 0.65,
+            cursor: 'pointer',
+            padding: 0,
+          }}
+        >
+          <svg width="9" height="9" viewBox="0 0 10 10" fill="none">
+            <path d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
+        </button>
+      </div>,
+      portalContainer
     );
   };
   const currencyBtnRef = useRef<HTMLButtonElement>(null);
@@ -13028,14 +16005,20 @@ export default function TickerPenProWidget({
       >
         <button
           ref={currencyBtnRef}
-          onClick={() => setShowCurrencyDropdown(!showCurrencyDropdown)}
+          onClick={() => {
+            const next = !showCurrencyDropdown;
+            if (next) announcePanelOpen('currency', 'menu');
+            setShowCurrencyDropdown(next);
+          }}
           title="Change display currency"
           style={{
-            background: showCurrencyDropdown ? 'rgba(255,255,255,0.12)' : 'rgba(20, 24, 38, 0.85)',
+            background: showCurrencyDropdown
+              ? (isLightChromeMode ? '#ebedf2' : 'rgba(255,255,255,0.12)')
+              : (isLightChromeMode ? 'rgba(248, 249, 253, 0.9)' : 'rgba(20, 24, 38, 0.85)'),
             backdropFilter: 'blur(6px)',
-            border: '1px solid rgba(255,255,255,0.10)',
+            border: isLightChromeMode ? '1px solid #d1d4dc' : '1px solid rgba(255,255,255,0.10)',
             borderRadius: '4px',
-            color: selectedCurrency === 'NATIVE' ? '#868993' : '#2196F3',
+            color: selectedCurrency === 'NATIVE' ? (isLightChromeMode ? '#5d606b' : '#868993') : '#2196F3',
             cursor: 'pointer',
             padding: '1px 4px',
             fontSize: '10px',
@@ -13049,13 +16032,13 @@ export default function TickerPenProWidget({
             whiteSpace: 'nowrap',
           }}
           onMouseEnter={(e) => {
-            e.currentTarget.style.background = 'rgba(255,255,255,0.12)';
-            e.currentTarget.style.borderColor = 'rgba(255,255,255,0.2)';
+            e.currentTarget.style.background = isLightChromeMode ? '#ebedf2' : 'rgba(255,255,255,0.12)';
+            e.currentTarget.style.borderColor = isLightChromeMode ? '#b2b5be' : 'rgba(255,255,255,0.2)';
           }}
           onMouseLeave={(e) => {
             if (!showCurrencyDropdown) {
-              e.currentTarget.style.background = 'rgba(20, 24, 38, 0.85)';
-              e.currentTarget.style.borderColor = 'rgba(255,255,255,0.10)';
+              e.currentTarget.style.background = isLightChromeMode ? 'rgba(248, 249, 253, 0.9)' : 'rgba(20, 24, 38, 0.85)';
+              e.currentTarget.style.borderColor = isLightChromeMode ? '#d1d4dc' : 'rgba(255,255,255,0.10)';
             }
           }}
         >
@@ -13068,9 +16051,9 @@ export default function TickerPenProWidget({
       yAxisContainer
     );
 
-    // Dropdown menu portaled to document.body (fixed position) to avoid Y-axis overflow clipping
+    // Dropdown menu portaled to active fullscreen host (or document.body) to avoid Y-axis overflow clipping
     let menuPortal = null;
-    if (showCurrencyDropdown) {
+    if (showCurrencyDropdown && portalContainer) {
       const btnRect = currencyBtnRef.current?.getBoundingClientRect();
       const menuRight = btnRect ? window.innerWidth - btnRect.right : 10;
       const availableCodes = Object.keys((window as any).__currency_rates__ || {});
@@ -13103,32 +16086,34 @@ export default function TickerPenProWidget({
             style={{
               position: 'fixed',
               top: 0, left: 0, right: 0, bottom: 0,
-              zIndex: 9998,
+              zIndex: 200000,
             }}
           />
           <div
+            className="custom-currency-dropdown-menu"
             style={{
               position: 'fixed',
               top: menuTop,
               ...(styles?.scalesPlacement === 'left'
                 ? { left: btnRect ? btnRect.left : 10 }
                 : { right: menuRight }),
-              background: 'rgba(24, 28, 41, 0.98)',
+              background: isLightChromeMode ? '#ffffff' : 'rgba(24, 28, 41, 0.98)',
               backdropFilter: 'blur(16px)',
-              border: '1px solid rgba(255,255,255,0.12)',
+              border: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255,255,255,0.12)',
               borderRadius: '6px',
-              boxShadow: '0 8px 32px rgba(0,0,0,0.5)',
+              boxShadow: isLightChromeMode ? '0 8px 24px rgba(19, 23, 34, 0.14)' : '0 8px 32px rgba(0,0,0,0.5)',
               padding: '6px 0',
-              zIndex: 9999,
+              zIndex: 200001,
               minWidth: '200px',
               maxHeight: '340px',
               display: 'flex',
               flexDirection: 'column',
               boxSizing: 'border-box',
+              color: isLightChromeMode ? '#131722' : '#d1d4dc',
             }}
           >
             {/* Search Input Box */}
-            <div style={{ padding: '4px 10px 8px 10px', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
+            <div style={{ padding: '4px 10px 8px 10px', borderBottom: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255,255,255,0.06)' }}>
               <input
                 type="text"
                 placeholder="Search currency..."
@@ -13136,10 +16121,10 @@ export default function TickerPenProWidget({
                 onChange={(e) => setCurrencySearchQuery(e.target.value)}
                 style={{
                   width: '100%',
-                  backgroundColor: 'rgba(20, 24, 38, 0.6)',
-                  border: '1px solid rgba(255,255,255,0.12)',
+                  backgroundColor: isLightChromeMode ? '#f0f3fa' : 'rgba(20, 24, 38, 0.6)',
+                  border: isLightChromeMode ? '1px solid #d1d4dc' : '1px solid rgba(255,255,255,0.12)',
                   borderRadius: '4px',
-                  color: '#ffffff',
+                  color: isLightChromeMode ? '#131722' : '#ffffff',
                   padding: '5px 8px',
                   fontSize: '11px',
                   outline: 'none',
@@ -13151,7 +16136,7 @@ export default function TickerPenProWidget({
                   e.currentTarget.style.borderColor = '#2196F3';
                 }}
                 onBlur={(e) => {
-                  e.currentTarget.style.borderColor = 'rgba(255,255,255,0.12)';
+                  e.currentTarget.style.borderColor = isLightChromeMode ? '#d1d4dc' : 'rgba(255,255,255,0.12)';
                 }}
               />
             </div>
@@ -13166,7 +16151,7 @@ export default function TickerPenProWidget({
               }}
             >
               {filteredOptions.length === 0 ? (
-                <div style={{ padding: '16px', fontSize: '11px', color: '#868993', textAlign: 'center', fontFamily: 'var(--font-sans)' }}>
+                <div style={{ padding: '16px', fontSize: '11px', color: isLightChromeMode ? '#787b86' : '#868993', textAlign: 'center', fontFamily: 'var(--font-sans)' }}>
                   No currencies found
                 </div>
               ) : (
@@ -13187,7 +16172,7 @@ export default function TickerPenProWidget({
                         padding: '7px 12px',
                         background: isActive ? 'rgba(33, 150, 243, 0.12)' : 'transparent',
                         border: 'none',
-                        color: isActive ? '#2196F3' : '#d1d4dc',
+                        color: isActive ? '#2196F3' : (isLightChromeMode ? '#131722' : '#d1d4dc'),
                         cursor: 'pointer',
                         fontSize: '11px',
                         fontFamily: 'var(--font-sans)',
@@ -13196,17 +16181,17 @@ export default function TickerPenProWidget({
                       }}
                       onMouseEnter={(e) => {
                         if (!isActive) {
-                          e.currentTarget.style.background = 'rgba(255,255,255,0.06)';
-                          e.currentTarget.style.color = '#ffffff';
+                          e.currentTarget.style.background = isLightChromeMode ? '#f0f3fa' : 'rgba(255,255,255,0.06)';
+                          e.currentTarget.style.color = isLightChromeMode ? '#000000' : '#ffffff';
                         }
                       }}
                       onMouseLeave={(e) => {
                         e.currentTarget.style.background = isActive ? 'rgba(33, 150, 243, 0.12)' : 'transparent';
-                        e.currentTarget.style.color = isActive ? '#2196F3' : '#d1d4dc';
+                        e.currentTarget.style.color = isActive ? '#2196F3' : (isLightChromeMode ? '#131722' : '#d1d4dc');
                       }}
                     >
                       <span style={{ fontWeight: isActive ? 600 : 400 }}>
-                        {opt.code === 'NATIVE' ? 'NAT — Native (pair default)' : `${opt.code} — ${opt.label}`}
+                        {opt.code === 'NATIVE' ? 'NAT â€” Native (pair default)' : `${opt.code} â€” ${opt.label}`}
                       </span>
                       {isActive && (
                         <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="#2196F3" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" style={{ marginLeft: 'auto' }}>
@@ -13220,7 +16205,7 @@ export default function TickerPenProWidget({
             </div>
           </div>
         </>,
-        document.body
+        portalContainer
       );
     }
 
@@ -13233,6 +16218,7 @@ export default function TickerPenProWidget({
   };
 
   const renderFloatingControls = () => {
+    if (replayStatus !== 'idle') return null;
     const navVis = styles?.navigationVisibility ?? 'hover';
     if (navVis === 'hidden') return null;
 
@@ -13448,11 +16434,32 @@ export default function TickerPenProWidget({
 
     const getParameterLabel = (indicatorName: string, index: number): string => {
       const name = indicatorName.toUpperCase();
-      if (name === 'MA' || name === 'EMA' || name === 'SMA' || name === 'WMA' || name === 'DEMA' || name === 'TEMA' || name === 'BBI' || name === 'OBV') {
+      if (name === 'MA' || name === 'EMA' || name === 'SMA' || name === 'WMA' || name === 'DEMA' || name === 'TEMA' || name === 'BBI' || name === 'OBV' || name === 'RSI' || name === 'WR' || name === 'BIAS') {
         return `Period ${index + 1}`;
       }
       if (name === 'BOLL') {
         return index === 0 ? 'Period' : 'Standard Deviation';
+      }
+      if (name === 'SAR') {
+        return index === 0 ? 'Start AF (x0.01)' : index === 1 ? 'Step AF (x0.01)' : 'Max AF (x0.01)';
+      }
+      if (name === 'KDJ') {
+        return index === 0 ? 'RSV Period' : index === 1 ? 'K Smoothing' : 'D Smoothing';
+      }
+      if (name === 'DMI') {
+        return index === 0 ? 'DI / ADX Period' : 'ADXR Period';
+      }
+      if (name === 'DMA') {
+        return index === 0 ? 'Short Period' : index === 1 ? 'Long Period' : 'AMA Period';
+      }
+      if (name === 'AO' || name === 'BRAR') {
+        return index === 0 ? (name === 'BRAR' ? 'Period' : 'Fast Period') : 'Slow Period';
+      }
+      if (name === 'EMV' || name === 'MTM' || name === 'PSY' || name === 'ROC' || name === 'TRIX' || name === 'VR') {
+        return index === 0 ? 'Period' : 'MA Period';
+      }
+      if (name === 'CR') {
+        return index === 0 ? 'CR Period' : `MA${index} Period`;
       }
       if (name === 'KAMA') {
         return index === 0 ? 'Efficiency Period' : index === 1 ? 'Fast Period' : 'Slow Period';
@@ -13463,7 +16470,7 @@ export default function TickerPenProWidget({
       if (name === 'MACD') {
         return index === 0 ? 'Fast Period' : index === 1 ? 'Slow Period' : 'Signal Period';
       }
-      if (name === 'RSI' || name === 'MFI' || name === 'CMO' || name === 'NATR' || name === 'STDDEV' || name === 'ATR') {
+      if (name === 'MFI' || name === 'CMO' || name === 'NATR' || name === 'STDDEV' || name === 'ATR' || name === 'CCI') {
         return 'Period';
       }
       if (name === 'STOCH') {
@@ -13481,16 +16488,65 @@ export default function TickerPenProWidget({
       if (name === 'VOL OVERLAY') {
         return 'Opacity';
       }
+      if (name === 'VOL_DELTA_OVERLAY') {
+        return index === 0 ? 'Opacity' : index === 1 ? 'MA Period' : 'Height (%)';
+      }
+      if (name === 'HMA' || name === 'VWMA' || name === 'DONCHIAN' || name === 'CMF' || name === 'CHOP') {
+        return 'Period';
+      }
+      if (name === 'SUPERTREND') {
+        return index === 0 ? 'ATR Period' : 'Factor';
+      }
+      if (name === 'ICHIMOKU') {
+        return index === 0 ? 'Conversion Line' : index === 1 ? 'Base Line' : index === 2 ? 'Lagging Span B' : 'Displacement';
+      }
+      if (name === 'KELTNER') {
+        return index === 0 ? 'EMA Period' : index === 1 ? 'Multiplier' : 'ATR Period';
+      }
+      if (name === 'ANCHORED_VWAP') {
+        return 'Anchor Bars Back';
+      }
+      if (name === 'ZIGZAG') {
+        return index === 0 ? 'Deviation (%)' : 'Depth';
+      }
+      if (name === 'VOLUME_PROFILE') {
+        return index === 0 ? 'Row Count' : 'Value Area (%)';
+      }
+      if (name === 'FVG_SMC') {
+        return index === 0 ? 'Max FVG Zones' : 'Swing Length';
+      }
+      if (name === 'CVD') {
+        return 'Signal MA Period';
+      }
+      if (name === 'SQZMOM') {
+        return index === 0 ? 'BB Length' : index === 1 ? 'BB Mult' : index === 2 ? 'KC Length' : 'KC Mult';
+      }
+      if (name === 'TSI') {
+        return index === 0 ? 'Long Length' : index === 1 ? 'Short Length' : 'Signal Length';
+      }
+      if (name === 'UO') {
+        return index === 0 ? 'Fast Period' : index === 1 ? 'Medium Period' : 'Slow Period';
+      }
+      if (name === 'BBW' || name === 'BBP') {
+        return index === 0 ? 'Period' : 'StdDev Mult';
+      }
       return `Parameter ${index + 1}`;
     };
 
     const getLegacyHeading = (n: string) => {
       const u = n.toUpperCase();
-      if (u === 'MA' || u === 'SMA') return 'MA';
+      if (u === 'PIVOTS_STANDARD') return 'Pivot Points Standard';
+      if (u === 'AUTO_FIB_RETRACEMENT') return 'Auto Fib Retracement';
+      if (u === 'SUPPORT_RESISTANCE_CHANNELS') return 'Support Resistance Channels';
+      if (u === 'MA') return 'MA';
+      if (u === 'SMA') return 'SMA';
       if (u === 'EMA') return 'EMA';
       if (u === 'BOLL') return 'BOLL';
+      if (u === 'BBI') return 'BBI';
+      if (u === 'SAR') return 'Parabolic SAR';
       if (u === 'VOL') return 'VOL';
       if (u === 'VOL OVERLAY') return 'Volume Overlay';
+      if (u === 'VOL_DELTA_OVERLAY') return 'Volume + Delta Overlay';
       if (u === 'RSI') return 'RSI';
       if (u === 'MACD') return 'MACD';
       if (u === 'KDJ') return 'KDJ';
@@ -13511,12 +16567,85 @@ export default function TickerPenProWidget({
       if (u === 'NATR') return 'NATR';
       if (u === 'STDDEV') return 'StdDev';
       if (u === 'ATR') return 'ATR';
+      if (u === 'AVP') return 'Average Price';
+      if (u === 'HMA') return 'Hull MA';
+      if (u === 'VWMA') return 'Volume Weighted MA';
+      if (u === 'SUPERTREND') return 'Supertrend';
+      if (u === 'ICHIMOKU') return 'Ichimoku Cloud';
+      if (u === 'DONCHIAN') return 'Donchian Channels';
+      if (u === 'KELTNER') return 'Keltner Channels';
+      if (u === 'ANCHORED_VWAP') return 'Anchored VWAP';
+      if (u === 'ZIGZAG') return 'Zig Zag';
+      if (u === 'VOLUME_PROFILE') return 'Volume Profile (VPVR)';
+      if (u === 'FVG_SMC') return 'Fair Value Gaps & BOS';
+      if (u === 'CVD') return 'Cumulative Volume Delta';
+      if (u === 'CMF') return 'Chaikin Money Flow';
+      if (u === 'SQZMOM') return 'Squeeze Momentum';
+      if (u === 'CHOP') return 'Choppiness Index';
+      if (u === 'TSI') return 'True Strength Index';
+      if (u === 'UO') return 'Ultimate Oscillator';
+      if (u === 'BBW') return 'Bollinger Bandwidth';
+      if (u === 'BBP') return 'Bollinger %B';
       return n;
     };
 
     const handleSave = () => {
       const cc = getCoreChart();
-      if (cc) {
+      const snapKey = editingIndicator.id || `${editingIndicator.paneId}::${editingIndicator.name}`;
+      const hiddenSnap = hiddenIndicatorsRef.current.get(snapKey);
+      const occIdx = getStudyOccurrence(cc, editingIndicator.name, editingIndicator.paneId, editingIndicator.id);
+
+      const applyOverrideOrSnapshot = (payload: { calcParams?: any[]; styles?: any }) => {
+        if (hiddenSnap) {
+          if (payload.calcParams !== undefined) {
+            hiddenSnap.calcParams = JSON.parse(JSON.stringify(payload.calcParams));
+            setActiveIndicators(prev => prev.map(x => (
+              x.id === snapKey ? { ...x, calcParams: [...payload.calcParams!] } : x
+            )));
+          }
+          if (payload.styles !== undefined) {
+            hiddenSnap.styles = { ...(hiddenSnap.styles || {}), ...payload.styles };
+          }
+          hiddenIndicatorsRef.current.set(snapKey, hiddenSnap);
+        } else {
+          cc?.overrideIndicator({
+            id: editingIndicator.id,
+            name: editingIndicator.name,
+            paneId: editingIndicator.paneId,
+            ...payload
+          });
+          // tickerpen's shouldUpdate does not mark styles-only changes dirty for draw; trigger immediate redraw
+          (cc as any)?.layout?.({ measureWidth: true, update: true, buildYAxisTick: true, forceBuildYAxisTick: true });
+        }
+        emitIndicatorSync({
+          kind: 'override',
+          name: editingIndicator.name,
+          paneId: editingIndicator.paneId === 'candle_pane' ? 'candle_pane' : 'sub',
+          occurrence: occIdx,
+          calcParams: payload.calcParams,
+          styles: payload.styles,
+        });
+      };
+
+      if (editingIndicator.sr) {
+        try { applyOverrideOrSnapshot({ calcParams: [{ ...editingIndicator.sr }] }); }
+        catch (error) { console.error('Failed to apply Support Resistance settings:', error); }
+        setEditingIndicator(null);
+        return;
+      }
+      if (editingIndicator.fib) {
+        try { applyOverrideOrSnapshot({ calcParams: [{ ...editingIndicator.fib }] }); }
+        catch (error) { console.error('Failed to apply Auto Fib settings:', error); }
+        setEditingIndicator(null);
+        return;
+      }
+      if (editingIndicator.pivot) {
+        try { applyOverrideOrSnapshot({ calcParams: [{ ...editingIndicator.pivot }] }); }
+        catch (error) { console.error('Failed to apply pivot settings:', error); }
+        setEditingIndicator(null);
+        return;
+      }
+      if (cc || hiddenSnap) {
         try {
           const newLines: any[] = [];
           const newBars: any[] = [];
@@ -13544,10 +16673,7 @@ export default function TickerPenProWidget({
           const cleanBars = Array.from(newBars).filter(Boolean);
           const cleanCircles = Array.from(newCircles).filter(Boolean);
 
-          cc.overrideIndicator({
-            id: editingIndicator.id,
-            name: editingIndicator.name,
-            paneId: editingIndicator.paneId,
+          applyOverrideOrSnapshot({
             calcParams: editingIndicator.calcParams,
             styles: {
               ...(cleanLines.length > 0 ? { lines: cleanLines } : {}),
@@ -13560,6 +16686,16 @@ export default function TickerPenProWidget({
         }
       }
       setEditingIndicator(null);
+    };
+
+    const updatePivotSettings = (patch: Partial<PivotPointsSettings>) => {
+      setEditingIndicator(current => current?.pivot ? { ...current, pivot: { ...current.pivot, ...patch } } : current);
+    };
+    const updateFibSettings = (patch: Partial<AutoFibSettings>) => {
+      setEditingIndicator(current => current?.fib ? { ...current, fib: { ...current.fib, ...patch } } : current);
+    };
+    const updateSRSettings = (patch: Partial<SupportResistanceSettings>) => {
+      setEditingIndicator(current => current?.sr ? { ...current, sr: { ...current.sr, ...patch } } : current);
     };
 
     const indicatorModalPos = modalPosMap['indicatorModal'] || {
@@ -13583,21 +16719,23 @@ export default function TickerPenProWidget({
         onClick={() => setEditingIndicator(null)}
       >
         <div
+          className="custom-indicator-settings-modal"
           onClick={(e) => e.stopPropagation()}
           style={{
             position: 'fixed',
             left: `${indicatorModalPos.x}px`,
             top: `${indicatorModalPos.y}px`,
             width: '380px',
-            backgroundColor: '#161720',
-            border: '1px solid rgba(255, 255, 255, 0.12)',
+            backgroundColor: isLightChromeMode ? '#ffffff' : '#161720',
+            border: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255, 255, 255, 0.12)',
             borderRadius: '12px',
-            boxShadow: '0 24px 60px rgba(0,0,0,0.75)',
+            boxShadow: isLightChromeMode ? '0 24px 60px rgba(19, 23, 34, 0.16)' : '0 24px 60px rgba(0,0,0,0.75)',
             display: 'flex',
             flexDirection: 'column',
             overflow: 'hidden',
             boxSizing: 'border-box',
-            fontFamily: "'Rubik', sans-serif"
+            fontFamily: "'Rubik', sans-serif",
+            color: isLightChromeMode ? '#131722' : '#d1d4dc'
           }}
         >
           {/* Modal Header */}
@@ -13605,25 +16743,25 @@ export default function TickerPenProWidget({
             onMouseDown={(e) => handleModalHeaderMouseDown('indicatorModal', e, 380, 440)}
             style={{
               padding: '14px 20px',
-              borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
+              borderBottom: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255, 255, 255, 0.08)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
               cursor: 'move',
               userSelect: 'none',
-              backgroundColor: '#11131a'
+              backgroundColor: isLightChromeMode ? '#f8f9fd' : '#11131a'
             }}
           >
-            <span style={{ fontWeight: 600, color: '#ffffff', fontSize: '15px', letterSpacing: '0.3px' }}>
+            <span style={{ fontWeight: 600, color: isLightChromeMode ? '#131722' : '#ffffff', fontSize: '15px', letterSpacing: '0.3px' }}>
               {getLegacyHeading(editingIndicator.name)} Settings
             </span>
             <button
               onClick={() => setEditingIndicator(null)}
               title="Close"
               style={{
-                background: 'rgba(255, 255, 255, 0.04)',
-                border: '1px solid rgba(255, 255, 255, 0.08)',
-                color: '#868993',
+                background: isLightChromeMode ? 'rgba(19, 23, 34, 0.04)' : 'rgba(255, 255, 255, 0.04)',
+                border: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255, 255, 255, 0.08)',
+                color: isLightChromeMode ? '#5d606b' : '#868993',
                 cursor: 'pointer',
                 borderRadius: '6px',
                 width: '28px',
@@ -13635,14 +16773,14 @@ export default function TickerPenProWidget({
                 transition: 'all 0.15s ease'
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.color = '#ffffff';
-                e.currentTarget.style.backgroundColor = 'rgba(242, 54, 69, 0.2)';
-                e.currentTarget.style.borderColor = 'rgba(242, 54, 69, 0.4)';
+                e.currentTarget.style.color = isLightChromeMode ? '#f23645' : '#ffffff';
+                e.currentTarget.style.backgroundColor = 'rgba(242, 54, 69, 0.14)';
+                e.currentTarget.style.borderColor = 'rgba(242, 54, 69, 0.35)';
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.color = '#868993';
-                e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.04)';
-                e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.08)';
+                e.currentTarget.style.color = isLightChromeMode ? '#5d606b' : '#868993';
+                e.currentTarget.style.backgroundColor = isLightChromeMode ? 'rgba(19, 23, 34, 0.04)' : 'rgba(255, 255, 255, 0.04)';
+                e.currentTarget.style.borderColor = isLightChromeMode ? '#e0e3eb' : 'rgba(255, 255, 255, 0.08)';
               }}
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
@@ -13656,8 +16794,8 @@ export default function TickerPenProWidget({
           <div
             style={{
               display: 'flex',
-              backgroundColor: '#101217',
-              borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
+              backgroundColor: isLightChromeMode ? '#f8f9fd' : '#101217',
+              borderBottom: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255, 255, 255, 0.08)',
               padding: '0 12px'
             }}
           >
@@ -13667,7 +16805,7 @@ export default function TickerPenProWidget({
                 padding: '12px 18px',
                 background: settingsTab === 'inputs' ? 'rgba(41, 98, 255, 0.08)' : 'transparent',
                 border: 'none',
-                color: settingsTab === 'inputs' ? '#2962ff' : '#868993',
+                color: settingsTab === 'inputs' ? '#2962ff' : (isLightChromeMode ? '#5d606b' : '#868993'),
                 borderBottom: settingsTab === 'inputs' ? '2px solid #2962ff' : '2px solid transparent',
                 cursor: 'pointer',
                 fontSize: '13px',
@@ -13676,13 +16814,13 @@ export default function TickerPenProWidget({
               }}
               onMouseEnter={(e) => {
                 if (settingsTab !== 'inputs') {
-                  e.currentTarget.style.color = '#ffffff';
-                  e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.03)';
+                  e.currentTarget.style.color = isLightChromeMode ? '#131722' : '#ffffff';
+                  e.currentTarget.style.backgroundColor = isLightChromeMode ? '#ebedf2' : 'rgba(255, 255, 255, 0.03)';
                 }
               }}
               onMouseLeave={(e) => {
                 if (settingsTab !== 'inputs') {
-                  e.currentTarget.style.color = '#868993';
+                  e.currentTarget.style.color = isLightChromeMode ? '#5d606b' : '#868993';
                   e.currentTarget.style.backgroundColor = 'transparent';
                 }
               }}
@@ -13695,7 +16833,7 @@ export default function TickerPenProWidget({
                 padding: '12px 18px',
                 background: settingsTab === 'style' ? 'rgba(41, 98, 255, 0.08)' : 'transparent',
                 border: 'none',
-                color: settingsTab === 'style' ? '#2962ff' : '#868993',
+                color: settingsTab === 'style' ? '#2962ff' : (isLightChromeMode ? '#5d606b' : '#868993'),
                 borderBottom: settingsTab === 'style' ? '2px solid #2962ff' : '2px solid transparent',
                 cursor: 'pointer',
                 fontSize: '13px',
@@ -13704,13 +16842,13 @@ export default function TickerPenProWidget({
               }}
               onMouseEnter={(e) => {
                 if (settingsTab !== 'style') {
-                  e.currentTarget.style.color = '#ffffff';
-                  e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.03)';
+                  e.currentTarget.style.color = isLightChromeMode ? '#131722' : '#ffffff';
+                  e.currentTarget.style.backgroundColor = isLightChromeMode ? '#ebedf2' : 'rgba(255, 255, 255, 0.03)';
                 }
               }}
               onMouseLeave={(e) => {
                 if (settingsTab !== 'style') {
-                  e.currentTarget.style.color = '#868993';
+                  e.currentTarget.style.color = isLightChromeMode ? '#5d606b' : '#868993';
                   e.currentTarget.style.backgroundColor = 'transparent';
                 }
               }}
@@ -13723,53 +16861,393 @@ export default function TickerPenProWidget({
           <div
             style={{
               padding: '20px',
-              maxHeight: '300px',
+              maxHeight: '320px',
               overflowY: 'auto',
               display: 'flex',
               flexDirection: 'column',
               gap: '16px',
-              backgroundColor: '#161720'
+              backgroundColor: isLightChromeMode ? '#ffffff' : '#161720',
+              color: isLightChromeMode ? '#131722' : '#d1d4dc'
             }}
           >
-            {settingsTab === 'inputs' ? (
-              editingIndicator.calcParams.length > 0 ? (
-                editingIndicator.calcParams.map((param, index) => {
-                  const labelText = getParameterLabel(editingIndicator.name, index);
-                  const isOverlayOpacity = editingIndicator.name === 'VOL OVERLAY' && index === 0;
-                  return (
-                    <div key={index} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: '13px', color: '#d1d4dc', fontWeight: 500 }}>
-                        {labelText}
-                      </span>
+            {(() => {
+              const rowLabelStyle: React.CSSProperties = {
+                fontSize: '13px',
+                color: isLightChromeMode ? '#131722' : '#d1d4dc',
+                fontWeight: 500
+              };
+              const renderSettingRow = (label: React.ReactNode, control: React.ReactNode, key?: string | number) => (
+                <div key={key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+                  {typeof label === 'string' ? <span style={rowLabelStyle}>{label}</span> : label}
+                  {control}
+                </div>
+              );
+
+              return settingsTab === 'inputs' ? (
+                editingIndicator.sr ? (
+                  <>
+                    {renderSettingRow(
+                      'Pivot period',
                       <CustomNumberAdjuster
-                        step={isOverlayOpacity ? 0.01 : 1}
-                        min={isOverlayOpacity ? 0 : 1}
-                        max={isOverlayOpacity ? 1 : undefined}
+                        step={1}
+                        min={4}
+                        max={30}
+                        value={editingIndicator.sr.pivotPeriod}
+                        onChange={(val) => updateSRSettings({ pivotPeriod: val })}
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Source',
+                      <CustomDropdown
+                        value={editingIndicator.sr.source}
+                        options={['High/Low', 'Close/Open']}
+                        onChange={(val) => updateSRSettings({ source: val as SupportResistanceSettings['source'] })}
+                        width={126}
+                        height={30}
+                      />
+                    )}
+                    {([
+                      ['Channel width %', 'channelWidth', 1, 8, 0.1],
+                      ['Minimum strength', 'minStrength', 1, 100, 1],
+                      ['Maximum S/R channels', 'maxChannels', 1, 10, 1],
+                      ['Pivot loopback', 'loopback', 100, 400, 10]
+                    ] as const).map(([label, key, min, max, step]) =>
+                      renderSettingRow(
+                        label,
+                        <CustomNumberAdjuster
+                          step={step}
+                          min={min}
+                          max={max}
+                          value={editingIndicator.sr![key]}
+                          onChange={(val) => updateSRSettings({ [key]: val })}
+                        />,
+                        key
+                      )
+                    )}
+                    {renderSettingRow(
+                      'Show pivot points',
+                      <CustomCheckbox
+                        checked={editingIndicator.sr.showPivots}
+                        onChange={(val) => updateSRSettings({ showPivots: val })}
+                        ariaLabel="Show pivot points"
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Show broken S/R',
+                      <CustomCheckbox
+                        checked={editingIndicator.sr.showBreaks}
+                        onChange={(val) => updateSRSettings({ showBreaks: val })}
+                        ariaLabel="Show broken S/R"
+                      />
+                    )}
+                    {([1, 2] as const).map((number) => {
+                      const enabledKey = number === 1 ? 'ma1Enabled' : 'ma2Enabled';
+                      const lengthKey = number === 1 ? 'ma1Length' : 'ma2Length';
+                      const typeKey = number === 1 ? 'ma1Type' : 'ma2Type';
+                      return renderSettingRow(
+                        <CustomCheckbox
+                          checked={editingIndicator.sr![enabledKey]}
+                          onChange={(val) => updateSRSettings({ [enabledKey]: val })}
+                          label={`MA ${number}`}
+                        />,
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <CustomDropdown
+                            value={editingIndicator.sr![typeKey]}
+                            options={['SMA', 'EMA']}
+                            onChange={(val) => updateSRSettings({ [typeKey]: val as 'SMA' | 'EMA' })}
+                            width={78}
+                            height={30}
+                          />
+                          <CustomNumberAdjuster
+                            step={1}
+                            min={1}
+                            max={1000}
+                            width={78}
+                            value={editingIndicator.sr![lengthKey]}
+                            onChange={(val) => updateSRSettings({ [lengthKey]: val })}
+                          />
+                        </div>,
+                        number
+                      );
+                    })}
+                  </>
+                ) : editingIndicator.fib ? (
+                  <>
+                    {renderSettingRow(
+                      'Deviation',
+                      <CustomNumberAdjuster
+                        step={0.1}
+                        min={0}
+                        value={editingIndicator.fib.deviation}
+                        onChange={(val) => updateFibSettings({ deviation: val })}
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Depth',
+                      <CustomNumberAdjuster
+                        step={1}
+                        min={2}
+                        value={editingIndicator.fib.depth}
+                        onChange={(val) => updateFibSettings({ depth: val })}
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Reverse',
+                      <CustomCheckbox
+                        checked={editingIndicator.fib.reverse}
+                        onChange={(val) => updateFibSettings({ reverse: val })}
+                        ariaLabel="Reverse"
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Extend',
+                      <CustomDropdown
+                        value={editingIndicator.fib.extend}
+                        options={['None', 'Left', 'Right', 'Both']}
+                        onChange={(val) => updateFibSettings({ extend: val as AutoFibSettings['extend'] })}
+                        width={126}
+                        height={30}
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Show prices',
+                      <CustomCheckbox
+                        checked={editingIndicator.fib.showPrices}
+                        onChange={(val) => updateFibSettings({ showPrices: val })}
+                        ariaLabel="Show prices"
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Show levels',
+                      <CustomCheckbox
+                        checked={editingIndicator.fib.showLevels}
+                        onChange={(val) => updateFibSettings({ showLevels: val })}
+                        ariaLabel="Show levels"
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Level format',
+                      <CustomDropdown
+                        value={editingIndicator.fib.levelsFormat}
+                        options={['Values', 'Percent']}
+                        onChange={(val) => updateFibSettings({ levelsFormat: val as AutoFibSettings['levelsFormat'] })}
+                        width={126}
+                        height={30}
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Labels position',
+                      <CustomDropdown
+                        value={editingIndicator.fib.labelsPosition}
+                        options={['Left', 'Right']}
+                        onChange={(val) => updateFibSettings({ labelsPosition: val as AutoFibSettings['labelsPosition'] })}
+                        width={126}
+                        height={30}
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Background transparency',
+                      <CustomNumberAdjuster
+                        step={1}
+                        min={0}
+                        max={100}
+                        value={editingIndicator.fib.backgroundTransparency}
+                        onChange={(val) => updateFibSettings({ backgroundTransparency: val })}
+                      />
+                    )}
+                  </>
+                ) : editingIndicator.pivot ? (
+                  <>
+                    {renderSettingRow(
+                      'Type',
+                      <CustomDropdown
+                        value={editingIndicator.pivot.type}
+                        options={['Traditional', 'Fibonacci', 'Woodie', 'Classic', 'DM', 'Camarilla']}
+                        onChange={(val) => updatePivotSettings({ type: val as PivotPointsSettings['type'] })}
+                        width={142}
+                        height={30}
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Pivots timeframe',
+                      <CustomDropdown
+                        value={editingIndicator.pivot.anchor}
+                        options={['Auto', 'Daily', 'Weekly', 'Monthly', 'Quarterly', 'Yearly', 'Biyearly', 'Triyearly', 'Quinquennially', 'Decennially']}
+                        onChange={(val) => updatePivotSettings({ anchor: val as PivotPointsSettings['anchor'] })}
+                        width={142}
+                        height={30}
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Number of pivots back',
+                      <CustomNumberAdjuster
+                        step={1}
+                        min={1}
+                        max={200}
+                        value={editingIndicator.pivot.history}
+                        onChange={(val) => updatePivotSettings({ history: val })}
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Use daily-based values',
+                      <CustomCheckbox
+                        checked={editingIndicator.pivot.dailyBased}
+                        onChange={(val) => updatePivotSettings({ dailyBased: val })}
+                        ariaLabel="Use daily-based values"
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Show labels',
+                      <CustomCheckbox
+                        checked={editingIndicator.pivot.showLabels}
+                        onChange={(val) => updatePivotSettings({ showLabels: val })}
+                        ariaLabel="Show labels"
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Show prices',
+                      <CustomCheckbox
+                        checked={editingIndicator.pivot.showPrices}
+                        onChange={(val) => updatePivotSettings({ showPrices: val })}
+                        ariaLabel="Show prices"
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Labels position',
+                      <CustomDropdown
+                        value={editingIndicator.pivot.labelPosition}
+                        options={['Left', 'Right']}
+                        onChange={(val) => updatePivotSettings({ labelPosition: val as 'Left' | 'Right' })}
+                        width={142}
+                        height={30}
+                      />
+                    )}
+                    {renderSettingRow(
+                      'Line width',
+                      <CustomNumberAdjuster
+                        step={1}
+                        min={1}
+                        max={10}
+                        value={editingIndicator.pivot.lineWidth}
+                        onChange={(val) => updatePivotSettings({ lineWidth: val })}
+                      />
+                    )}
+                  </>
+                ) : editingIndicator.calcParams.length > 0 ? (
+                  editingIndicator.calcParams.map((param, index) => {
+                    const labelText = getParameterLabel(editingIndicator.name, index);
+                    const isOverlayOpacity =
+                      (editingIndicator.name === 'VOL OVERLAY' || editingIndicator.name === 'VOL_DELTA_OVERLAY') && index === 0;
+                    const isVolDeltaHeight = editingIndicator.name === 'VOL_DELTA_OVERLAY' && index === 2;
+                    const isDecimalFactor =
+                      (editingIndicator.name === 'SUPERTREND' && index === 1) ||
+                      (editingIndicator.name === 'KELTNER' && index === 1) ||
+                      (editingIndicator.name === 'ZIGZAG' && index === 0) ||
+                      ((editingIndicator.name === 'SQZMOM' || editingIndicator.name === 'BBW' || editingIndicator.name === 'BBP') &&
+                        (index === 1 || index === 3));
+                    return renderSettingRow(
+                      labelText,
+                      <CustomNumberAdjuster
+                        step={isOverlayOpacity ? 0.01 : isVolDeltaHeight ? 2 : isDecimalFactor ? 0.1 : 1}
+                        min={isOverlayOpacity ? 0 : isVolDeltaHeight ? 10 : isDecimalFactor ? 0.1 : 1}
+                        max={isOverlayOpacity ? 1 : isVolDeltaHeight ? 50 : undefined}
                         value={param}
                         onChange={(val) => {
                           const newParams = [...editingIndicator.calcParams];
                           newParams[index] = val;
                           setEditingIndicator({ ...editingIndicator, calcParams: newParams });
                         }}
-                      />
-                    </div>
-                  );
-                })
+                      />,
+                      index
+                    );
+                  })
+                ) : (
+                  <div style={{ textAlign: 'center', color: '#868993', fontSize: '13px', padding: '10px 0' }}>
+                    No inputs to configure.
+                  </div>
+                )
               ) : (
-                <div style={{ textAlign: 'center', color: '#868993', fontSize: '13px', padding: '10px 0' }}>
-                  No inputs to configure.
-                </div>
-              )
-            ) : (
-              // Style settings
-              editingIndicator.figures.length > 0 ? (
-                editingIndicator.figures.map((fig, index) => {
-                  const labelText = (fig.title || fig.key || '').replace(/[:：\s]+$/, '');
-                  return (
-                    <div key={index} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: '13px', color: '#d1d4dc', fontWeight: 500 }}>
-                        {labelText || 'Plot'}
-                      </span>
+                // Style settings
+                editingIndicator.fib ? (
+                  AUTO_FIB_VALUES.map((_, index) =>
+                    renderSettingRow(
+                      <CustomCheckbox
+                        checked={editingIndicator.fib!.visible[index] !== false}
+                        onChange={(checked) => {
+                          const visible = [...editingIndicator.fib!.visible];
+                          visible[index] = checked;
+                          updateFibSettings({ visible });
+                        }}
+                        label={`Level ${index + 1}`}
+                        ariaLabel={`Show fib level ${index + 1}`}
+                      />,
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                        <CustomNumberAdjuster
+                          step={0.001}
+                          width={88}
+                          value={editingIndicator.fib!.values[index]}
+                          onChange={(val) => {
+                            const values = [...editingIndicator.fib!.values];
+                            values[index] = val;
+                            updateFibSettings({ values });
+                          }}
+                        />
+                        <ColorPicker
+                          color={editingIndicator.fib!.colors[index] || '#787b86'}
+                          onChange={(newColor) => {
+                            const colors = [...editingIndicator.fib!.colors];
+                            colors[index] = newColor;
+                            updateFibSettings({ colors });
+                          }}
+                        />
+                      </div>,
+                      index
+                    )
+                  )
+                ) : editingIndicator.sr ? (
+                  ([
+                    ['Resistance', 'resistanceColor'],
+                    ['Support', 'supportColor'],
+                    ['Inside zone', 'insideColor']
+                  ] as const).map(([label, key]) =>
+                    renderSettingRow(
+                      label,
+                      <ColorPicker
+                        color={editingIndicator.sr![key]}
+                        onChange={(newColor) => updateSRSettings({ [key]: newColor })}
+                      />,
+                      key
+                    )
+                  )
+                ) : editingIndicator.pivot ? (
+                  PIVOT_LEVELS.map((name, index) =>
+                    renderSettingRow(
+                      <CustomCheckbox
+                        checked={editingIndicator.pivot!.visible[index] !== false}
+                        onChange={(checked) => {
+                          const visible = [...editingIndicator.pivot!.visible];
+                          visible[index] = checked;
+                          updatePivotSettings({ visible });
+                        }}
+                        label={name}
+                        ariaLabel={`Show ${name}`}
+                      />,
+                      <ColorPicker
+                        color={editingIndicator.pivot!.colors[index] || '#fb8c00'}
+                        onChange={(newColor) => {
+                          const colors = [...editingIndicator.pivot!.colors];
+                          colors[index] = newColor;
+                          updatePivotSettings({ colors });
+                        }}
+                      />,
+                      name
+                    )
+                  )
+                ) : editingIndicator.figures.length > 0 ? (
+                  editingIndicator.figures.map((fig, index) => {
+                    const labelText = (fig.title || fig.key || '').replace(/[:ï¼š\s]+$/, '');
+                    return renderSettingRow(
+                      labelText || 'Plot',
                       <ColorPicker
                         color={editingIndicator.colors[index]}
                         onChange={(newColor) => {
@@ -13777,35 +17255,36 @@ export default function TickerPenProWidget({
                           newColors[index] = newColor;
                           setEditingIndicator({ ...editingIndicator, colors: newColors });
                         }}
-                      />
-                    </div>
-                  );
-                })
-              ) : (
-                <div style={{ textAlign: 'center', color: '#868993', fontSize: '13px', padding: '10px 0' }}>
-                  No colors to configure.
-                </div>
-              )
-            )}
+                      />,
+                      index
+                    );
+                  })
+                ) : (
+                  <div style={{ textAlign: 'center', color: '#868993', fontSize: '13px', padding: '10px 0' }}>
+                    No colors to configure.
+                  </div>
+                )
+              );
+            })()}
           </div>
 
           {/* Modal Actions */}
           <div
             style={{
               padding: '14px 20px',
-              borderTop: '1px solid rgba(255, 255, 255, 0.08)',
+              borderTop: isLightChromeMode ? '1px solid #e0e3eb' : '1px solid rgba(255, 255, 255, 0.08)',
               display: 'flex',
               justifyContent: 'flex-end',
               gap: '10px',
-              backgroundColor: '#11131a'
+              backgroundColor: isLightChromeMode ? '#f8f9fd' : '#11131a'
             }}
           >
             <button
               onClick={() => setEditingIndicator(null)}
               style={{
                 backgroundColor: 'transparent',
-                border: '1px solid rgba(255, 255, 255, 0.15)',
-                color: '#d1d4dc',
+                border: isLightChromeMode ? '1px solid #d1d4dc' : '1px solid rgba(255, 255, 255, 0.15)',
+                color: isLightChromeMode ? '#131722' : '#d1d4dc',
                 borderRadius: '6px',
                 padding: '6px 16px',
                 cursor: 'pointer',
@@ -13814,12 +17293,12 @@ export default function TickerPenProWidget({
                 transition: 'all 0.15s ease'
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.04)';
-                e.currentTarget.style.color = '#ffffff';
+                e.currentTarget.style.backgroundColor = isLightChromeMode ? '#ebedf2' : 'rgba(255, 255, 255, 0.04)';
+                e.currentTarget.style.color = isLightChromeMode ? '#000000' : '#ffffff';
               }}
               onMouseLeave={(e) => {
                 e.currentTarget.style.backgroundColor = 'transparent';
-                e.currentTarget.style.color = '#d1d4dc';
+                e.currentTarget.style.color = isLightChromeMode ? '#131722' : '#d1d4dc';
               }}
             >
               Cancel
@@ -13940,6 +17419,7 @@ export default function TickerPenProWidget({
       };
     };
 
+    const isNoteOverlay = editingTextOverlay.overlayName === 'note';
     const isLocked = editingTextOverlay.locked ?? false;
     const isBold = editingTextOverlay.fontWeight === 'bold';
     const isItalic = editingTextOverlay.fontStyle === 'italic';
@@ -13947,7 +17427,7 @@ export default function TickerPenProWidget({
     const hasBackground = editingTextOverlay.backgroundColor && editingTextOverlay.backgroundColor !== 'transparent';
     const hasBorder = editingTextOverlay.borderColor && editingTextOverlay.borderColor !== 'transparent';
 
-    const bgParsed = parseRgba(editingTextOverlay.backgroundColor || 'transparent');
+    const bgParsed = parseRgba(editingTextOverlay.backgroundColor || (isNoteOverlay ? '#FFEB3B' : 'transparent'));
     const borderParsed = parseRgba(editingTextOverlay.borderColor || 'transparent');
 
     return (
@@ -13970,7 +17450,7 @@ export default function TickerPenProWidget({
           fontFamily: "'Rubik', 'Rubik', sans-serif",
           boxSizing: 'border-box',
           gap: '6px',
-          height: '38px'
+          height: '44px'
         }}
       >
         {/* Drag Handle */}
@@ -13990,11 +17470,11 @@ export default function TickerPenProWidget({
           onMouseEnter={(e) => e.currentTarget.style.color = '#d1d4dc'}
           onMouseLeave={(e) => e.currentTarget.style.color = '#787b86'}
         >
-          <GripVertical size={16} />
+          <GripVertical size={20} />
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Text Color Picker (ColorStylePicker with "A" indicator) */}
         <ColorStylePicker
@@ -14009,7 +17489,7 @@ export default function TickerPenProWidget({
         />
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Font Size Selector (Custom Dropdown) */}
         <div style={{ position: 'relative' }} title="Text Size">
@@ -14024,29 +17504,29 @@ export default function TickerPenProWidget({
               border: 'none',
               borderRadius: '4px',
               color: isSizeDropdownOpen ? '#2979ff' : '#d1d4dc',
-              padding: '0 6px',
-              fontSize: '12px',
+              padding: '0 8px',
+              fontSize: '13px',
               fontWeight: '500',
               cursor: 'pointer',
               outline: 'none',
               display: 'flex',
               alignItems: 'center',
               gap: '4px',
-              height: '26px',
+              height: '32px',
               boxSizing: 'border-box'
             }}
           >
-            <span style={{ fontSize: '12px', fontWeight: '500', minWidth: '14px', textAlign: 'center' }}>
+            <span style={{ fontSize: '13px', fontWeight: '500', minWidth: '18px', textAlign: 'center' }}>
               {editingTextOverlay.fontSize}
             </span>
-            <ChevronDown size={12} color="#787b86" />
+            <ChevronDown size={14} color="#787b86" />
           </button>
 
           {isSizeDropdownOpen && (
             <div
               style={{
                 position: 'absolute',
-                top: '32px',
+                top: '38px',
                 left: '0',
                 backgroundColor: '#1e222d',
                 border: '1px solid #2a2e39',
@@ -14088,22 +17568,22 @@ export default function TickerPenProWidget({
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Styles: B, I, U */}
         <div style={{ display: 'flex', gap: '3px' }}>
           <button
             onClick={() => updateAndSave('fontWeight', isBold ? 'normal' : 'bold')}
             style={{
-              width: '26px',
-              height: '26px',
+              width: '32px',
+              height: '32px',
               backgroundColor: isBold ? 'rgba(41, 98, 255, 0.18)' : 'transparent',
               border: isBold ? '1px solid #2962ff' : '1px solid transparent',
               borderRadius: '4px',
               color: isBold ? '#2979ff' : '#d1d4dc',
               cursor: 'pointer',
               fontWeight: 'bold',
-              fontSize: '12px',
+              fontSize: '14px',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -14120,15 +17600,15 @@ export default function TickerPenProWidget({
           <button
             onClick={() => updateAndSave('fontStyle', isItalic ? 'normal' : 'italic')}
             style={{
-              width: '26px',
-              height: '26px',
+              width: '32px',
+              height: '32px',
               backgroundColor: isItalic ? 'rgba(41, 98, 255, 0.18)' : 'transparent',
               border: isItalic ? '1px solid #2962ff' : '1px solid transparent',
               borderRadius: '4px',
               color: isItalic ? '#2979ff' : '#d1d4dc',
               cursor: 'pointer',
               fontStyle: 'italic',
-              fontSize: '12px',
+              fontSize: '14px',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -14145,15 +17625,15 @@ export default function TickerPenProWidget({
           <button
             onClick={() => updateAndSave('underline', !isUnderline)}
             style={{
-              width: '26px',
-              height: '26px',
+              width: '32px',
+              height: '32px',
               backgroundColor: isUnderline ? 'rgba(41, 98, 255, 0.18)' : 'transparent',
               border: isUnderline ? '1px solid #2962ff' : '1px solid transparent',
               borderRadius: '4px',
               color: isUnderline ? '#2979ff' : '#d1d4dc',
               cursor: 'pointer',
               textDecoration: 'underline',
-              fontSize: '12px',
+              fontSize: '14px',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -14169,48 +17649,58 @@ export default function TickerPenProWidget({
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
-        {/* Background ColorStylePicker Panel */}
-        <ColorStylePicker
-          color={bgParsed.hex}
-          opacity={bgParsed.opacity}
-          hideStyleSelector={true}
-          onChange={(newColor, newOpacity) => {
-            if (newColor === 'transparent') {
-              updateAndSave('backgroundColor', 'transparent');
-            } else {
-              const { r, g, b } = hexToRgb(newColor);
-              updateAndSave('backgroundColor', `rgba(${r}, ${g}, ${b}, ${newOpacity})`);
-            }
-          }}
-        />
+        {/* Background / Note ColorStylePicker Panel */}
+        <div
+          title={isNoteOverlay ? 'Note Color' : 'Background Color'}
+          style={{ display: 'flex', alignItems: 'center' }}
+          data-testid={isNoteOverlay ? 'note-color-picker' : 'text-bg-color-picker'}
+        >
+          <ColorStylePicker
+            color={bgParsed.hex}
+            opacity={bgParsed.opacity}
+            hideStyleSelector={true}
+            onChange={(newColor, newOpacity) => {
+              if (newColor === 'transparent') {
+                updateAndSave('backgroundColor', 'transparent');
+              } else {
+                const { r, g, b } = hexToRgb(newColor);
+                updateAndSave('backgroundColor', `rgba(${r}, ${g}, ${b}, ${newOpacity})`);
+              }
+            }}
+          />
+        </div>
+
+        {!isNoteOverlay && (
+          <>
+            {/* Divider */}
+            <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+
+            {/* Border ColorStylePicker Panel */}
+            <ColorStylePicker
+              color={borderParsed.hex}
+              opacity={borderParsed.opacity}
+              hideStyleSelector={true}
+              onChange={(newColor, newOpacity) => {
+                if (newColor === 'transparent') {
+                  updateAndSave('borderColor', 'transparent');
+                } else {
+                  const { r, g, b } = hexToRgb(newColor);
+                  updateAndSave('borderColor', `rgba(${r}, ${g}, ${b}, ${newOpacity})`);
+                }
+              }}
+            />
+          </>
+        )}
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
-
-        {/* Border ColorStylePicker Panel */}
-        <ColorStylePicker
-          color={borderParsed.hex}
-          opacity={borderParsed.opacity}
-          hideStyleSelector={true}
-          onChange={(newColor, newOpacity) => {
-            if (newColor === 'transparent') {
-              updateAndSave('borderColor', 'transparent');
-            } else {
-              const { r, g, b } = hexToRgb(newColor);
-              updateAndSave('borderColor', `rgba(${r}, ${g}, ${b}, ${newOpacity})`);
-            }
-          }}
-        />
-
-        {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Lock Button */}
         <button
           onClick={() => updateAndSave('locked', !isLocked)}
-          title={isLocked ? 'Unlock Text' : 'Lock Text'}
+          title={isLocked ? (isNoteOverlay ? 'Unlock Note' : 'Unlock Text') : (isNoteOverlay ? 'Lock Note' : 'Lock Text')}
           style={{
             background: isLocked ? 'rgba(41, 98, 255, 0.18)' : 'transparent',
             border: isLocked ? '1px solid #2962ff' : 'none',
@@ -14221,14 +17711,14 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { if (!isLocked) { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; } }}
           onMouseLeave={e => { if (!isLocked) { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; } }}
         >
-          {isLocked ? <LockbtnIcon width={16} height={16} /> : <UnlockbtnIcon width={16} height={16} />}
+          {isLocked ? <LockbtnIcon width={20} height={20} /> : <UnlockbtnIcon width={20} height={20} />}
         </button>
 
         {/* Hide / Visibility (Eye) Button */}
@@ -14257,17 +17747,23 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
           onMouseLeave={e => { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; }}
         >
-          <Eye size={15} />
+          <Eye size={19} />
         </button>
 
         {/* Duplicate Button */}
+        <ToolbarAlertButton
+          overlayId={editingTextOverlay.overlayId}
+          overlayName={editingTextOverlay.overlayName || 'text'}
+          points={editingTextOverlay.points}
+          isLight={false}
+        />
         <button
           onClick={() => cloneOverlayInStack(editingTextOverlay.overlayId)}
           title="Duplicate"
@@ -14281,14 +17777,14 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
           onMouseLeave={e => { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; }}
         >
-          <Copy size={15} />
+          <Copy size={19} />
         </button>
 
         {/* Visual Order / Layers Dropdown Button */}
@@ -14310,21 +17806,21 @@ export default function TickerPenProWidget({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               boxSizing: 'border-box'
             }}
             onMouseEnter={e => { if (!isTextLayersDropdownOpen) { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; } }}
             onMouseLeave={e => { if (!isTextLayersDropdownOpen) { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; } }}
           >
-            <Layers size={15} />
+            <Layers size={19} />
           </button>
 
           {isTextLayersDropdownOpen && (
             <div
               style={{
                 position: 'absolute',
-                top: '32px',
+                top: '38px',
                 left: '0',
                 backgroundColor: '#1e222d',
                 border: '1px solid #2a2e39',
@@ -14378,7 +17874,7 @@ export default function TickerPenProWidget({
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Trash/Delete Button */}
         <button
@@ -14388,8 +17884,8 @@ export default function TickerPenProWidget({
             border: 'none',
             color: '#787b86',
             cursor: 'pointer',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             padding: 0,
             borderRadius: '4px',
             display: 'flex',
@@ -14408,7 +17904,7 @@ export default function TickerPenProWidget({
           }}
           title="Delete text"
         >
-          <DeletebtnIcon width={16} height={16} />
+          <DeletebtnIcon width={20} height={20} />
         </button>
       </div>
     );
@@ -14560,7 +18056,7 @@ export default function TickerPenProWidget({
           fontFamily: "'Rubik', 'Rubik', sans-serif",
           boxSizing: 'border-box',
           gap: '6px',
-          height: '38px'
+          height: '44px'
         }}
       >
         {/* Drag Handle */}
@@ -14580,11 +18076,11 @@ export default function TickerPenProWidget({
           onMouseEnter={(e) => e.currentTarget.style.color = '#d1d4dc'}
           onMouseLeave={(e) => e.currentTarget.style.color = '#787b86'}
         >
-          <GripVertical size={16} />
+          <GripVertical size={20} />
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Main Line / One Color & Style Picker */}
         <ColorStylePicker
@@ -14648,27 +18144,27 @@ export default function TickerPenProWidget({
               border: 'none',
               borderRadius: '4px',
               color: isTrendWidthDropdownOpen ? '#2979ff' : '#d1d4dc',
-              padding: '0 6px',
+              padding: '0 8px',
               cursor: 'pointer',
               outline: 'none',
               display: 'flex',
               alignItems: 'center',
               gap: '4px',
-              height: '26px',
+              height: '32px',
               boxSizing: 'border-box'
             }}
           >
-            <span style={{ fontSize: '12px', fontWeight: '500', minWidth: '14px', textAlign: 'center' }}>
+            <span style={{ fontSize: '13px', fontWeight: '500', minWidth: '18px', textAlign: 'center' }}>
               {trendWidth}px
             </span>
-            <ChevronDown size={12} color="#787b86" />
+            <ChevronDown size={14} color="#787b86" />
           </button>
 
           {isTrendWidthDropdownOpen && (
             <div
               style={{
                 position: 'absolute',
-                top: '32px',
+                top: '38px',
                 left: '0',
                 backgroundColor: '#1e222d',
                 border: '1px solid #2a2e39',
@@ -14714,7 +18210,7 @@ export default function TickerPenProWidget({
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Settings Gear Button (Using Top Panel New Icon) */}
         <button
@@ -14724,8 +18220,8 @@ export default function TickerPenProWidget({
             border: '1px solid transparent',
             color: '#868993',
             cursor: 'pointer',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             padding: 0,
             borderRadius: '4px',
             display: 'flex',
@@ -14744,7 +18240,7 @@ export default function TickerPenProWidget({
           }}
           title="Settings"
         >
-          <svg width="16" height="16" viewBox="0 0 33.136 28.412" style={{ pointerEvents: 'none' }}>
+          <svg width="20" height="20" viewBox="0 0 33.136 28.412" style={{ pointerEvents: 'none' }}>
             <g id="Setting">
               <path fillRule="evenodd" clipRule="evenodd" fill="currentColor" stroke="currentColor" strokeWidth="0.5" strokeMiterlimit="10" d="M22.77,14.206c0,3.426-2.777,6.203-6.203,6.203s-6.203-2.777-6.203-6.203s2.777-6.203,6.203-6.203S22.77,10.78,22.77,14.206z M21.22,14.206c0,2.569-2.083,4.652-4.652,4.652s-4.652-2.083-4.652-4.652s2.083-4.652,4.652-4.652S21.22,11.637,21.22,14.206z" />
               <path fillRule="evenodd" clipRule="evenodd" fill="currentColor" stroke="currentColor" strokeWidth="0.5" strokeMiterlimit="10" d="M8.039,0.25h17.057l7.753,13.956l-7.753,13.956H8.039L0.286,14.206L8.039,0.25z M2.054,14.206L8.97,1.801h15.227l6.9,12.405 l-6.9,12.405H8.97l-6.9-12.405H2.054z" />
@@ -14766,14 +18262,14 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { if (!isFibLocked) { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; } }}
           onMouseLeave={e => { if (!isFibLocked) { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; } }}
         >
-          {isFibLocked ? <LockbtnIcon width={16} height={16} /> : <UnlockbtnIcon width={16} height={16} />}
+          {isFibLocked ? <LockbtnIcon width={20} height={20} /> : <UnlockbtnIcon width={20} height={20} />}
         </button>
 
         {/* Hide / Visibility (Eye) Button */}
@@ -14803,17 +18299,23 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
           onMouseLeave={e => { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; }}
         >
-          <Eye size={15} />
+          <Eye size={19} />
         </button>
 
         {/* Duplicate Button */}
+        <ToolbarAlertButton
+          overlayId={editingFibOverlay.overlayId}
+          overlayName={editingFibOverlay.overlayName || 'fib-retracement'}
+          points={editingFibOverlay.points}
+          isLight={false}
+        />
         <button
           onClick={() => cloneOverlayInStack(editingFibOverlay.overlayId)}
           title="Duplicate"
@@ -14827,14 +18329,14 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
           onMouseLeave={e => { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; }}
         >
-          <Copy size={15} />
+          <Copy size={19} />
         </button>
 
         {/* Visual Order / Layers Dropdown Button */}
@@ -14857,21 +18359,21 @@ export default function TickerPenProWidget({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               boxSizing: 'border-box'
             }}
             onMouseEnter={e => { if (!isFibLayersDropdownOpen) { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; } }}
             onMouseLeave={e => { if (!isFibLayersDropdownOpen) { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; } }}
           >
-            <Layers size={15} />
+            <Layers size={19} />
           </button>
 
           {isFibLayersDropdownOpen && (
             <div
               style={{
                 position: 'absolute',
-                top: '32px',
+                top: '38px',
                 left: '0',
                 backgroundColor: '#1e222d',
                 border: '1px solid #2a2e39',
@@ -14925,7 +18427,7 @@ export default function TickerPenProWidget({
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Delete Button */}
         <button
@@ -14935,8 +18437,8 @@ export default function TickerPenProWidget({
             border: 'none',
             color: '#787b86',
             cursor: 'pointer',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             padding: 0,
             borderRadius: '4px',
             display: 'flex',
@@ -14955,14 +18457,17 @@ export default function TickerPenProWidget({
           }}
           title="Remove"
         >
-          <DeletebtnIcon width={16} height={16} />
+          <DeletebtnIcon width={20} height={20} />
         </button>
       </div>
     );
   };
 
-  const CustomCheckbox = ({ checked, onChange, label }: { checked: boolean; onChange: (val: boolean) => void; label?: React.ReactNode }) => (
+  const CustomCheckbox = ({ checked, onChange, label, ariaLabel }: { checked: boolean; onChange: (val: boolean) => void; label?: React.ReactNode; ariaLabel?: string }) => (
     <label
+      role="checkbox"
+      aria-checked={checked}
+      aria-label={ariaLabel || (typeof label === 'string' ? label : undefined)}
       onClick={(e) => {
         e.stopPropagation();
         onChange(!checked);
@@ -14980,8 +18485,8 @@ export default function TickerPenProWidget({
           width: '16px',
           height: '16px',
           borderRadius: '4px',
-          border: checked ? '1px solid #ffffff' : '2px solid #868993',
-          backgroundColor: checked ? '#ffffff' : 'transparent',
+          border: checked ? '1px solid #2962ff' : (isLightChromeMode ? '2px solid #b2b5be' : '2px solid #868993'),
+          backgroundColor: checked ? '#2962ff' : 'transparent',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
@@ -14994,7 +18499,7 @@ export default function TickerPenProWidget({
           <svg width="10" height="8" viewBox="0 0 10 8" fill="none" style={{ display: 'block' }}>
             <path
               d="M1.5 4L4 6.5L8.5 1.5"
-              stroke="#131722"
+              stroke="#ffffff"
               strokeWidth="2.2"
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -15002,7 +18507,7 @@ export default function TickerPenProWidget({
           </svg>
         )}
       </div>
-      {label && <span style={{ fontSize: '13px', color: '#d1d4dc', fontWeight: 500 }}>{label}</span>}
+      {label && <span style={{ fontSize: '13px', color: isLightChromeMode ? '#131722' : '#d1d4dc', fontWeight: 500 }}>{label}</span>}
     </label>
   );
 
@@ -15510,21 +19015,14 @@ export default function TickerPenProWidget({
                           checked={item.enabled !== false}
                           onChange={(val) => updateLevelItem(idx, { enabled: val })}
                         />
-                        <input
-                          type="number"
-                          step="any"
+                        <WheelLevelInput
                           value={item.value}
-                          onChange={(e) => updateLevelItem(idx, { value: parseFloat(e.target.value) || 0 })}
-                          style={{
-                            width: '56px',
-                            backgroundColor: '#161922',
-                            border: '1px solid #2a2e39',
-                            borderRadius: '6px',
-                            color: item.enabled !== false ? '#d1d4dc' : '#6b7280',
-                            fontSize: '12px',
-                            padding: '3px 6px',
-                            outline: 'none'
-                          }}
+                          enabled={item.enabled !== false}
+                          step={0.05}
+                          width="56px"
+                          fontSize="12px"
+                          padding="3px 6px"
+                          onChange={(val) => updateLevelItem(idx, { value: val })}
                         />
                       </div>
                       <ColorStylePicker
@@ -15568,22 +19066,15 @@ export default function TickerPenProWidget({
                   onChange={(val) => updateAndSaveFib('filled', val)}
                   label="Background"
                 />
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: (editingFibOverlay.filled ?? true) ? 1 : 0.4 }}>
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    disabled={!(editingFibOverlay.filled ?? true)}
-                    value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
-                    onChange={(e) => updateAndSaveFib('backgroundOpacity', parseFloat((parseInt(e.target.value) / 100).toFixed(2)))}
-                    style={{
-                      width: '90px',
-                      accentColor: '#2962ff',
-                      cursor: 'pointer'
-                    }}
-                  />
-                </div>
+                <TransparencySliderBar
+                  mode="opacity"
+                  color={editingFibOverlay.oneColor || editingFibOverlay.color || '#2962ff'}
+                  disabled={!(editingFibOverlay.filled ?? true)}
+                  isLight={false}
+                  width={142}
+                  value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
+                  onChange={(val) => updateAndSaveFib('backgroundOpacity', parseFloat((val / 100).toFixed(2)))}
+                />
               </div>
             </div>
           ) : isFibSpeedFan ? (
@@ -15606,21 +19097,14 @@ export default function TickerPenProWidget({
                               checked={item.enabled !== false}
                               onChange={(val) => updatePriceLevelItem(idx, { enabled: val })}
                             />
-                            <input
-                              type="number"
-                              step="any"
+                            <WheelLevelInput
                               value={item.value}
-                              onChange={(e) => updatePriceLevelItem(idx, { value: parseFloat(e.target.value) || 0 })}
-                              style={{
-                                width: '56px',
-                                backgroundColor: '#161922',
-                                border: '1px solid #2a2e39',
-                                borderRadius: '6px',
-                                color: item.enabled !== false ? '#d1d4dc' : '#6b7280',
-                                fontSize: '12px',
-                                padding: '3px 6px',
-                                outline: 'none'
-                              }}
+                              enabled={item.enabled !== false}
+                              step={0.05}
+                              width="56px"
+                              fontSize="12px"
+                              padding="3px 6px"
+                              onChange={(val) => updatePriceLevelItem(idx, { value: val })}
                             />
                           </div>
                           <ColorStylePicker
@@ -15648,21 +19132,14 @@ export default function TickerPenProWidget({
                               checked={item.enabled !== false}
                               onChange={(val) => updatePriceLevelItem(idx, { enabled: val })}
                             />
-                            <input
-                              type="number"
-                              step="any"
+                            <WheelLevelInput
                               value={item.value}
-                              onChange={(e) => updatePriceLevelItem(idx, { value: parseFloat(e.target.value) || 0 })}
-                              style={{
-                                width: '56px',
-                                backgroundColor: '#161922',
-                                border: '1px solid #2a2e39',
-                                borderRadius: '6px',
-                                color: item.enabled !== false ? '#d1d4dc' : '#6b7280',
-                                fontSize: '12px',
-                                padding: '3px 6px',
-                                outline: 'none'
-                              }}
+                              enabled={item.enabled !== false}
+                              step={0.05}
+                              width="56px"
+                              fontSize="12px"
+                              padding="3px 6px"
+                              onChange={(val) => updatePriceLevelItem(idx, { value: val })}
                             />
                           </div>
                           <ColorStylePicker
@@ -15712,21 +19189,14 @@ export default function TickerPenProWidget({
                               checked={item.enabled !== false}
                               onChange={(val) => updateTimeLevelItem(idx, { enabled: val })}
                             />
-                            <input
-                              type="number"
-                              step="any"
+                            <WheelLevelInput
                               value={item.value}
-                              onChange={(e) => updateTimeLevelItem(idx, { value: parseFloat(e.target.value) || 0 })}
-                              style={{
-                                width: '56px',
-                                backgroundColor: '#161922',
-                                border: '1px solid #2a2e39',
-                                borderRadius: '6px',
-                                color: item.enabled !== false ? '#d1d4dc' : '#6b7280',
-                                fontSize: '12px',
-                                padding: '3px 6px',
-                                outline: 'none'
-                              }}
+                              enabled={item.enabled !== false}
+                              step={0.05}
+                              width="56px"
+                              fontSize="12px"
+                              padding="3px 6px"
+                              onChange={(val) => updateTimeLevelItem(idx, { value: val })}
                             />
                           </div>
                           <ColorStylePicker
@@ -15754,21 +19224,14 @@ export default function TickerPenProWidget({
                               checked={item.enabled !== false}
                               onChange={(val) => updateTimeLevelItem(idx, { enabled: val })}
                             />
-                            <input
-                              type="number"
-                              step="any"
+                            <WheelLevelInput
                               value={item.value}
-                              onChange={(e) => updateTimeLevelItem(idx, { value: parseFloat(e.target.value) || 0 })}
-                              style={{
-                                width: '56px',
-                                backgroundColor: '#161922',
-                                border: '1px solid #2a2e39',
-                                borderRadius: '6px',
-                                color: item.enabled !== false ? '#d1d4dc' : '#6b7280',
-                                fontSize: '12px',
-                                padding: '3px 6px',
-                                outline: 'none'
-                              }}
+                              enabled={item.enabled !== false}
+                              step={0.05}
+                              width="56px"
+                              fontSize="12px"
+                              padding="3px 6px"
+                              onChange={(val) => updateTimeLevelItem(idx, { value: val })}
                             />
                           </div>
                           <ColorStylePicker
@@ -15828,22 +19291,15 @@ export default function TickerPenProWidget({
                   onChange={(val) => updateAndSaveFib('filled', val)}
                   label="Background"
                 />
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: (editingFibOverlay.filled ?? true) ? 1 : 0.4 }}>
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    disabled={!(editingFibOverlay.filled ?? true)}
-                    value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
-                    onChange={(e) => updateAndSaveFib('backgroundOpacity', parseFloat((parseInt(e.target.value) / 100).toFixed(2)))}
-                    style={{
-                      width: '90px',
-                      accentColor: '#2962ff',
-                      cursor: 'pointer'
-                    }}
-                  />
-                </div>
+                <TransparencySliderBar
+                  mode="opacity"
+                  color={editingFibOverlay.oneColor || editingFibOverlay.color || '#2962ff'}
+                  disabled={!(editingFibOverlay.filled ?? true)}
+                  isLight={false}
+                  width={142}
+                  value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
+                  onChange={(val) => updateAndSaveFib('backgroundOpacity', parseFloat((val / 100).toFixed(2)))}
+                />
               </div>
 
               {/* Grid */}
@@ -15962,21 +19418,11 @@ export default function TickerPenProWidget({
                         checked={item.enabled !== false}
                         onChange={(val) => updateLevelItem(idx, { enabled: val })}
                       />
-                      <input
-                        type="number"
-                        step="any"
+                      <WheelLevelInput
                         value={item.value}
-                        onChange={(e) => updateLevelItem(idx, { value: parseFloat(e.target.value) || 0 })}
-                        style={{
-                          width: '74px',
-                          backgroundColor: '#161922',
-                          border: '1px solid #2a2e39',
-                          borderRadius: '6px',
-                          color: item.enabled !== false ? '#d1d4dc' : '#6b7280',
-                          fontSize: '13px',
-                          padding: '4px 8px',
-                          outline: 'none'
-                        }}
+                        enabled={item.enabled !== false}
+                        step={0.05}
+                        onChange={(val) => updateLevelItem(idx, { value: val })}
                       />
                     </div>
                     <ColorStylePicker
@@ -16019,25 +19465,15 @@ export default function TickerPenProWidget({
                   onChange={(val) => updateAndSaveFib('filled', val)}
                   label="Background"
                 />
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: (editingFibOverlay.filled ?? true) ? 1 : 0.4 }}>
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    disabled={!(editingFibOverlay.filled ?? true)}
-                    value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
-                    onChange={(e) => updateAndSaveFib('backgroundOpacity', parseFloat((parseInt(e.target.value) / 100).toFixed(2)))}
-                    style={{
-                      width: '100px',
-                      accentColor: '#2962ff',
-                      cursor: 'pointer'
-                    }}
-                  />
-                  <span style={{ fontSize: '12px', minWidth: '32px', textAlign: 'right', color: '#9db2ce', fontWeight: 500 }}>
-                    {Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}%
-                  </span>
-                </div>
+                <TransparencySliderBar
+                  mode="opacity"
+                  color={editingFibOverlay.oneColor || editingFibOverlay.color || '#2962ff'}
+                  disabled={!(editingFibOverlay.filled ?? true)}
+                  isLight={false}
+                  width={148}
+                  value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
+                  onChange={(val) => updateAndSaveFib('backgroundOpacity', parseFloat((val / 100).toFixed(2)))}
+                />
               </div>
 
               {/* Levels (labels) */}
@@ -16090,21 +19526,11 @@ export default function TickerPenProWidget({
                         checked={item.enabled !== false}
                         onChange={(val) => updateLevelItem(idx, { enabled: val })}
                       />
-                      <input
-                        type="number"
-                        step="any"
+                      <WheelLevelInput
                         value={item.value}
-                        onChange={(e) => updateLevelItem(idx, { value: parseFloat(e.target.value) || 0 })}
-                        style={{
-                          width: '74px',
-                          backgroundColor: '#161922',
-                          border: '1px solid #2a2e39',
-                          borderRadius: '6px',
-                          color: item.enabled !== false ? '#d1d4dc' : '#6b7280',
-                          fontSize: '13px',
-                          padding: '4px 8px',
-                          outline: 'none'
-                        }}
+                        enabled={item.enabled !== false}
+                        step={0.05}
+                        onChange={(val) => updateLevelItem(idx, { value: val })}
                       />
                     </div>
                     <ColorStylePicker
@@ -16147,25 +19573,15 @@ export default function TickerPenProWidget({
                   onChange={(val) => updateAndSaveFib('filled', val)}
                   label="Background"
                 />
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: (editingFibOverlay.filled ?? true) ? 1 : 0.4 }}>
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    disabled={!(editingFibOverlay.filled ?? true)}
-                    value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
-                    onChange={(e) => updateAndSaveFib('backgroundOpacity', parseFloat((parseInt(e.target.value) / 100).toFixed(2)))}
-                    style={{
-                      width: '100px',
-                      accentColor: '#2962ff',
-                      cursor: 'pointer'
-                    }}
-                  />
-                  <span style={{ fontSize: '12px', minWidth: '32px', textAlign: 'right', color: '#9db2ce', fontWeight: 500 }}>
-                    {Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}%
-                  </span>
-                </div>
+                <TransparencySliderBar
+                  mode="opacity"
+                  color={editingFibOverlay.oneColor || editingFibOverlay.color || '#2962ff'}
+                  disabled={!(editingFibOverlay.filled ?? true)}
+                  isLight={false}
+                  width={148}
+                  value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
+                  onChange={(val) => updateAndSaveFib('backgroundOpacity', parseFloat((val / 100).toFixed(2)))}
+                />
               </div>
 
               {/* Levels (labels) */}
@@ -16218,21 +19634,11 @@ export default function TickerPenProWidget({
                         checked={item.enabled !== false}
                         onChange={(val) => updateLevelItem(idx, { enabled: val })}
                       />
-                      <input
-                        type="number"
-                        step="any"
+                      <WheelLevelInput
                         value={item.value}
-                        onChange={(e) => updateLevelItem(idx, { value: parseFloat(e.target.value) || 0 })}
-                        style={{
-                          width: '74px',
-                          backgroundColor: '#161922',
-                          border: '1px solid #2a2e39',
-                          borderRadius: '6px',
-                          color: item.enabled !== false ? '#d1d4dc' : '#6b7280',
-                          fontSize: '13px',
-                          padding: '4px 8px',
-                          outline: 'none'
-                        }}
+                        enabled={item.enabled !== false}
+                        step={0.05}
+                        onChange={(val) => updateLevelItem(idx, { value: val })}
                       />
                     </div>
                     <ColorStylePicker
@@ -16275,25 +19681,15 @@ export default function TickerPenProWidget({
                   onChange={(val) => updateAndSaveFib('filled', val)}
                   label="Background"
                 />
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: (editingFibOverlay.filled ?? true) ? 1 : 0.4 }}>
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    disabled={!(editingFibOverlay.filled ?? true)}
-                    value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
-                    onChange={(e) => updateAndSaveFib('backgroundOpacity', parseFloat((parseInt(e.target.value) / 100).toFixed(2)))}
-                    style={{
-                      width: '100px',
-                      accentColor: '#2962ff',
-                      cursor: 'pointer'
-                    }}
-                  />
-                  <span style={{ fontSize: '12px', minWidth: '32px', textAlign: 'right', color: '#9db2ce', fontWeight: 500 }}>
-                    {Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}%
-                  </span>
-                </div>
+                <TransparencySliderBar
+                  mode="opacity"
+                  color={editingFibOverlay.oneColor || editingFibOverlay.color || '#2962ff'}
+                  disabled={!(editingFibOverlay.filled ?? true)}
+                  isLight={false}
+                  width={148}
+                  value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
+                  onChange={(val) => updateAndSaveFib('backgroundOpacity', parseFloat((val / 100).toFixed(2)))}
+                />
               </div>
 
               {/* Levels (labels) */}
@@ -16355,21 +19751,11 @@ export default function TickerPenProWidget({
                         checked={item.enabled !== false}
                         onChange={(val) => updateLevelItem(idx, { enabled: val })}
                       />
-                      <input
-                        type="number"
-                        step="any"
+                      <WheelLevelInput
                         value={item.value}
-                        onChange={(e) => updateLevelItem(idx, { value: parseFloat(e.target.value) || 0 })}
-                        style={{
-                          width: '74px',
-                          backgroundColor: '#161922',
-                          border: '1px solid #2a2e39',
-                          borderRadius: '6px',
-                          color: item.enabled !== false ? '#d1d4dc' : '#6b7280',
-                          fontSize: '13px',
-                          padding: '4px 8px',
-                          outline: 'none'
-                        }}
+                        enabled={item.enabled !== false}
+                        step={0.05}
+                        onChange={(val) => updateLevelItem(idx, { value: val })}
                       />
                     </div>
                     <ColorStylePicker
@@ -16412,25 +19798,15 @@ export default function TickerPenProWidget({
                   onChange={(val) => updateAndSaveFib('filled', val)}
                   label="Background"
                 />
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: (editingFibOverlay.filled ?? true) ? 1 : 0.4 }}>
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    disabled={!(editingFibOverlay.filled ?? true)}
-                    value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
-                    onChange={(e) => updateAndSaveFib('backgroundOpacity', parseFloat((parseInt(e.target.value) / 100).toFixed(2)))}
-                    style={{
-                      width: '100px',
-                      accentColor: '#2962ff',
-                      cursor: 'pointer'
-                    }}
-                  />
-                  <span style={{ fontSize: '12px', minWidth: '32px', textAlign: 'right', color: '#9db2ce', fontWeight: 500 }}>
-                    {Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}%
-                  </span>
-                </div>
+                <TransparencySliderBar
+                  mode="opacity"
+                  color={editingFibOverlay.oneColor || editingFibOverlay.color || '#2962ff'}
+                  disabled={!(editingFibOverlay.filled ?? true)}
+                  isLight={false}
+                  width={148}
+                  value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
+                  onChange={(val) => updateAndSaveFib('backgroundOpacity', parseFloat((val / 100).toFixed(2)))}
+                />
               </div>
 
               {/* Levels (labels) */}
@@ -16494,21 +19870,11 @@ export default function TickerPenProWidget({
                         checked={item.enabled !== false}
                         onChange={(val) => updateLevelItem(idx, { enabled: val })}
                       />
-                      <input
-                        type="number"
-                        step="any"
+                      <WheelLevelInput
                         value={item.value}
-                        onChange={(e) => updateLevelItem(idx, { value: parseFloat(e.target.value) || 0 })}
-                        style={{
-                          width: '74px',
-                          backgroundColor: '#161922',
-                          border: '1px solid #2a2e39',
-                          borderRadius: '6px',
-                          color: item.enabled !== false ? '#d1d4dc' : '#6b7280',
-                          fontSize: '13px',
-                          padding: '4px 8px',
-                          outline: 'none'
-                        }}
+                        enabled={item.enabled !== false}
+                        step={0.05}
+                        onChange={(val) => updateLevelItem(idx, { value: val })}
                       />
                     </div>
                     <ColorStylePicker
@@ -16551,25 +19917,15 @@ export default function TickerPenProWidget({
                   onChange={(val) => updateAndSaveFib('filled', val)}
                   label="Background"
                 />
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: (editingFibOverlay.filled ?? true) ? 1 : 0.4 }}>
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    disabled={!(editingFibOverlay.filled ?? true)}
-                    value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
-                    onChange={(e) => updateAndSaveFib('backgroundOpacity', parseFloat((parseInt(e.target.value) / 100).toFixed(2)))}
-                    style={{
-                      width: '100px',
-                      accentColor: '#2962ff',
-                      cursor: 'pointer'
-                    }}
-                  />
-                  <span style={{ fontSize: '12px', minWidth: '32px', textAlign: 'right', color: '#9db2ce', fontWeight: 500 }}>
-                    {Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}%
-                  </span>
-                </div>
+                <TransparencySliderBar
+                  mode="opacity"
+                  color={editingFibOverlay.oneColor || editingFibOverlay.color || '#2962ff'}
+                  disabled={!(editingFibOverlay.filled ?? true)}
+                  isLight={false}
+                  width={148}
+                  value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
+                  onChange={(val) => updateAndSaveFib('backgroundOpacity', parseFloat((val / 100).toFixed(2)))}
+                />
               </div>
 
               {/* Labels & Alignments */}
@@ -16639,7 +19995,7 @@ export default function TickerPenProWidget({
                     <CustomDropdown
                       value={editingFibOverlay.trendlineStyle ?? 'dashed'}
                       options={[
-                        { value: 'solid', label: '—— Solid' },
+                        { value: 'solid', label: 'â€”â€” Solid' },
                         { value: 'dashed', label: '---- Dashed' },
                         { value: 'dotted', label: '.... Dotted' }
                       ]}
@@ -16658,7 +20014,7 @@ export default function TickerPenProWidget({
                   <CustomDropdown
                     value={editingFibOverlay.levelLineStyle ?? 'solid'}
                     options={[
-                      { value: 'solid', label: '—— Solid' },
+                      { value: 'solid', label: 'â€”â€” Solid' },
                       { value: 'dashed', label: '---- Dashed' },
                       { value: 'dotted', label: '.... Dotted' }
                     ]}
@@ -16819,21 +20175,15 @@ export default function TickerPenProWidget({
                   onChange={(val) => updateAndSaveFib('filled', val)}
                   label="Background"
                 />
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', opacity: (editingFibOverlay.filled ?? true) ? 1 : 0.4 }}>
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="1"
-                    disabled={!(editingFibOverlay.filled ?? true)}
-                    value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
-                    onChange={(e) => updateAndSaveFib('backgroundOpacity', parseFloat((parseInt(e.target.value) / 100).toFixed(2)))}
-                    style={{ width: '100px', accentColor: '#2962ff', cursor: 'pointer' }}
-                  />
-                  <span style={{ fontSize: '12px', minWidth: '32px', textAlign: 'right', color: '#9db2ce' }}>
-                    {Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}%
-                  </span>
-                </div>
+                <TransparencySliderBar
+                  mode="opacity"
+                  color={editingFibOverlay.oneColor || editingFibOverlay.color || '#2962ff'}
+                  disabled={!(editingFibOverlay.filled ?? true)}
+                  isLight={false}
+                  width={148}
+                  value={Math.round((editingFibOverlay.backgroundOpacity ?? 0.15) * 100)}
+                  onChange={(val) => updateAndSaveFib('backgroundOpacity', parseFloat((val / 100).toFixed(2)))}
+                />
               </div>
 
               {/* 6. Reverse (Hidden for Fib Extension & Fib Channel) */}
@@ -17159,7 +20509,7 @@ export default function TickerPenProWidget({
           fontFamily: "'Rubik', 'Rubik', sans-serif",
           boxSizing: 'border-box',
           gap: '6px',
-          height: '38px'
+          height: '44px'
         }}
       >
         {/* Drag Handle */}
@@ -17179,11 +20529,11 @@ export default function TickerPenProWidget({
           onMouseEnter={(e) => e.currentTarget.style.color = '#d1d4dc'}
           onMouseLeave={(e) => e.currentTarget.style.color = '#787b86'}
         >
-          <GripVertical size={16} />
+          <GripVertical size={20} />
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Target Profit Color Picker */}
         <ColorStylePicker
@@ -17198,7 +20548,7 @@ export default function TickerPenProWidget({
         />
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Stop Loss Color Picker */}
         <ColorStylePicker
@@ -17213,7 +20563,7 @@ export default function TickerPenProWidget({
         />
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Settings Gear Button */}
         <button
@@ -17223,8 +20573,8 @@ export default function TickerPenProWidget({
             border: '1px solid transparent',
             color: '#868993',
             cursor: 'pointer',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             padding: 0,
             borderRadius: '4px',
             display: 'flex',
@@ -17243,7 +20593,7 @@ export default function TickerPenProWidget({
           }}
           title="Detailed Settings"
         >
-          <svg width="16" height="16" viewBox="0 0 33.136 28.412" style={{ pointerEvents: 'none' }}>
+          <svg width="20" height="20" viewBox="0 0 33.136 28.412" style={{ pointerEvents: 'none' }}>
             <g id="Setting">
               <path fillRule="evenodd" clipRule="evenodd" fill="currentColor" stroke="currentColor" strokeWidth="0.5" strokeMiterlimit="10" d="M22.77,14.206c0,3.426-2.777,6.203-6.203,6.203s-6.203-2.777-6.203-6.203s2.777-6.203,6.203-6.203S22.77,10.78,22.77,14.206z M21.22,14.206c0,2.569-2.083,4.652-4.652,4.652s-4.652-2.083-4.652-4.652s2.083-4.652,4.652-4.652S21.22,11.637,21.22,14.206z" />
               <path fillRule="evenodd" clipRule="evenodd" fill="currentColor" stroke="currentColor" strokeWidth="0.5" strokeMiterlimit="10" d="M8.039,0.25h17.057l7.753,13.956l-7.753,13.956H8.039L0.286,14.206L8.039,0.25z M2.054,14.206L8.97,1.801h15.227l6.9,12.405 l-6.9,12.405H8.97l-6.9-12.405H2.054z" />
@@ -17278,17 +20628,23 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
           onMouseLeave={e => { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; }}
         >
-          <Eye size={15} />
+          <Eye size={19} />
         </button>
 
         {/* Clone / Duplicate Button */}
+        <ToolbarAlertButton
+          overlayId={editingPositionOverlay.overlayId}
+          overlayName={editingPositionOverlay.overlayName || 'long-position'}
+          points={editingPositionOverlay.points}
+          isLight={false}
+        />
         <button
           onClick={() => cloneOverlayInStack(editingPositionOverlay.overlayId)}
           title="Duplicate"
@@ -17302,14 +20658,14 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
           onMouseLeave={e => { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; }}
         >
-          <Copy size={15} />
+          <Copy size={19} />
         </button>
 
         {/* Visual Order / Layers Dropdown Button */}
@@ -17330,21 +20686,21 @@ export default function TickerPenProWidget({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               boxSizing: 'border-box'
             }}
             onMouseEnter={e => { if (!isPositionLayersDropdownOpen) { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; } }}
             onMouseLeave={e => { if (!isPositionLayersDropdownOpen) { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; } }}
           >
-            <Layers size={15} />
+            <Layers size={19} />
           </button>
 
           {isPositionLayersDropdownOpen && (
             <div
               style={{
                 position: 'absolute',
-                top: '32px',
+                top: '38px',
                 left: '0',
                 backgroundColor: '#1e222d',
                 border: '1px solid #2a2e39',
@@ -17398,7 +20754,7 @@ export default function TickerPenProWidget({
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Trash/Delete Button */}
         <button
@@ -17408,8 +20764,8 @@ export default function TickerPenProWidget({
             border: '1px solid transparent',
             color: '#868993',
             cursor: 'pointer',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             padding: 0,
             borderRadius: '4px',
             display: 'flex',
@@ -17428,7 +20784,7 @@ export default function TickerPenProWidget({
           }}
           title="Delete position tool"
         >
-          <svg width="15" height="16" viewBox="0 0 18 20" style={{ pointerEvents: 'none' }}>
+          <svg width="19" height="20" viewBox="0 0 18 20" style={{ pointerEvents: 'none' }}>
             <g id="Delete">
               <path fill="currentColor" d="M13,3h5v1h-2.01l-1.33,14.64c-0.072,0.773-0.723,1.363-1.5,1.36H4.84c-0.773-0.002-1.418-0.591-1.49-1.36L2.01,4H0V3h5V2c0-1.1,0.9-2,2-2h4c1.105,0,2,0.895,2,2V3z M7,1C6.448,1,6,1.448,6,2v1h6V2c0-0.552-0.448-1-1-1H7z M3.02,4l1.32,14.54c0.021,0.26,0.239,0.461,0.5,0.46h8.33c0.261,0.001,0.479-0.2,0.5-0.46L14.99,4H3.02z" />
             </g>
@@ -18423,7 +21779,7 @@ export default function TickerPenProWidget({
           fontFamily: "'Rubik', 'Rubik', sans-serif",
           boxSizing: 'border-box',
           gap: '6px',
-          height: '38px'
+          height: '44px'
         }}
       >
         {/* Drag Handle */}
@@ -18443,11 +21799,11 @@ export default function TickerPenProWidget({
           onMouseEnter={(e) => e.currentTarget.style.color = '#d1d4dc'}
           onMouseLeave={(e) => e.currentTarget.style.color = '#787b86'}
         >
-          <GripVertical size={16} />
+          <GripVertical size={20} />
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* ColorStylePicker for Flag/Pin color */}
         <ColorStylePicker
@@ -18461,7 +21817,7 @@ export default function TickerPenProWidget({
         />
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Lock Button */}
         <button
@@ -18477,14 +21833,14 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { if (!isPinFlagLocked) { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; } }}
           onMouseLeave={e => { if (!isPinFlagLocked) { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; } }}
         >
-          {isPinFlagLocked ? <LockbtnIcon width={16} height={16} /> : <UnlockbtnIcon width={16} height={16} />}
+          {isPinFlagLocked ? <LockbtnIcon width={20} height={20} /> : <UnlockbtnIcon width={20} height={20} />}
         </button>
 
         {/* Hide / Visibility (Eye) Button */}
@@ -18513,17 +21869,23 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
           onMouseLeave={e => { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; }}
         >
-          <Eye size={15} />
+          <Eye size={19} />
         </button>
 
         {/* Duplicate Button */}
+        <ToolbarAlertButton
+          overlayId={editingPinFlagOverlay.overlayId}
+          overlayName={editingPinFlagOverlay.overlayName || 'pin'}
+          points={editingPinFlagOverlay.points}
+          isLight={false}
+        />
         <button
           onClick={() => cloneOverlayInStack(editingPinFlagOverlay.overlayId)}
           title="Duplicate"
@@ -18537,14 +21899,14 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
           onMouseLeave={e => { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; }}
         >
-          <Copy size={15} />
+          <Copy size={19} />
         </button>
 
         {/* Visual Order / Layers Dropdown Button */}
@@ -18565,21 +21927,21 @@ export default function TickerPenProWidget({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               boxSizing: 'border-box'
             }}
             onMouseEnter={e => { if (!isPinFlagLayersDropdownOpen) { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; } }}
             onMouseLeave={e => { if (!isPinFlagLayersDropdownOpen) { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; } }}
           >
-            <Layers size={15} />
+            <Layers size={19} />
           </button>
 
           {isPinFlagLayersDropdownOpen && (
             <div
               style={{
                 position: 'absolute',
-                top: '32px',
+                top: '38px',
                 left: '0',
                 backgroundColor: '#1e222d',
                 border: '1px solid #2a2e39',
@@ -18633,7 +21995,7 @@ export default function TickerPenProWidget({
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Trash/Delete Button */}
         <button
@@ -18643,8 +22005,8 @@ export default function TickerPenProWidget({
             border: 'none',
             color: '#787b86',
             cursor: 'pointer',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             padding: 0,
             borderRadius: '4px',
             display: 'flex',
@@ -18663,7 +22025,7 @@ export default function TickerPenProWidget({
           }}
           title={isPin ? 'Delete Pin' : 'Delete Flag'}
         >
-          <DeletebtnIcon width={16} height={16} />
+          <DeletebtnIcon width={20} height={20} />
         </button>
       </div>
     );
@@ -18771,7 +22133,7 @@ export default function TickerPenProWidget({
           fontFamily: "'Rubik', 'Rubik', sans-serif",
           boxSizing: 'border-box',
           gap: '6px',
-          height: '38px'
+          height: '44px'
         }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -18792,11 +22154,11 @@ export default function TickerPenProWidget({
           onMouseEnter={(e) => e.currentTarget.style.color = '#d1d4dc'}
           onMouseLeave={(e) => e.currentTarget.style.color = '#787b86'}
         >
-          <GripVertical size={16} />
+          <GripVertical size={20} />
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Line Color Selection (ColorStylePicker) */}
         <ColorStylePicker
@@ -18810,7 +22172,7 @@ export default function TickerPenProWidget({
         />
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Line px size selector dropdown */}
         <div style={{ position: 'relative' }} title="Line Width">
@@ -18825,27 +22187,27 @@ export default function TickerPenProWidget({
               border: 'none',
               borderRadius: '4px',
               color: isElliottSizeDropdownOpen ? '#2979ff' : '#d1d4dc',
-              padding: '0 6px',
+              padding: '0 8px',
               cursor: 'pointer',
               outline: 'none',
               display: 'flex',
               alignItems: 'center',
               gap: '4px',
-              height: '26px',
+              height: '32px',
               boxSizing: 'border-box'
             }}
           >
-            <span style={{ fontSize: '12px', fontWeight: '500', minWidth: '14px', textAlign: 'center' }}>
+            <span style={{ fontSize: '13px', fontWeight: '500', minWidth: '18px', textAlign: 'center' }}>
               {currentSize}px
             </span>
-            <ChevronDown size={12} color="#787b86" />
+            <ChevronDown size={14} color="#787b86" />
           </button>
 
           {isElliottSizeDropdownOpen && (
             <div
               style={{
                 position: 'absolute',
-                top: '32px',
+                top: '38px',
                 left: '0',
                 backgroundColor: '#1e222d',
                 border: '1px solid #2a2e39',
@@ -18887,7 +22249,7 @@ export default function TickerPenProWidget({
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Lock Button */}
         <button
@@ -18903,14 +22265,14 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { if (!isElliottLocked) { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; } }}
           onMouseLeave={e => { if (!isElliottLocked) { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; } }}
         >
-          {isElliottLocked ? <LockbtnIcon width={16} height={16} /> : <UnlockbtnIcon width={16} height={16} />}
+          {isElliottLocked ? <LockbtnIcon width={20} height={20} /> : <UnlockbtnIcon width={20} height={20} />}
         </button>
 
         {/* Hide / Visibility (Eye) Button */}
@@ -18940,17 +22302,23 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
           onMouseLeave={e => { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; }}
         >
-          <Eye size={15} />
+          <Eye size={19} />
         </button>
 
         {/* Duplicate Button */}
+        <ToolbarAlertButton
+          overlayId={editingElliottOverlay.overlayId}
+          overlayName={editingElliottOverlay.overlayName || 'elliott-impulse'}
+          points={editingElliottOverlay.points}
+          isLight={false}
+        />
         <button
           onClick={() => cloneOverlayInStack(editingElliottOverlay.overlayId)}
           title="Duplicate"
@@ -18964,14 +22332,14 @@ export default function TickerPenProWidget({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             boxSizing: 'border-box'
           }}
           onMouseEnter={e => { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; }}
           onMouseLeave={e => { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; }}
         >
-          <Copy size={15} />
+          <Copy size={19} />
         </button>
 
         {/* Visual Order / Layers Dropdown Button */}
@@ -18993,21 +22361,21 @@ export default function TickerPenProWidget({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              height: '26px',
-              width: '26px',
+              height: '32px',
+              width: '32px',
               boxSizing: 'border-box'
             }}
             onMouseEnter={e => { if (!isElliottLayersDropdownOpen) { e.currentTarget.style.color = '#ffffff'; e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'; } }}
             onMouseLeave={e => { if (!isElliottLayersDropdownOpen) { e.currentTarget.style.color = '#787b86'; e.currentTarget.style.backgroundColor = 'transparent'; } }}
           >
-            <Layers size={15} />
+            <Layers size={19} />
           </button>
 
           {isElliottLayersDropdownOpen && (
             <div
               style={{
                 position: 'absolute',
-                top: '32px',
+                top: '38px',
                 left: '0',
                 backgroundColor: '#1e222d',
                 border: '1px solid #2a2e39',
@@ -19061,7 +22429,7 @@ export default function TickerPenProWidget({
         </div>
 
         {/* Divider */}
-        <div style={{ width: '1px', height: '20px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
+        <div style={{ width: '1px', height: '24px', backgroundColor: '#2a2e39', margin: '0 1px' }} />
 
         {/* Trash/Delete Button */}
         <button
@@ -19071,8 +22439,8 @@ export default function TickerPenProWidget({
             border: 'none',
             color: '#787b86',
             cursor: 'pointer',
-            height: '26px',
-            width: '26px',
+            height: '32px',
+            width: '32px',
             padding: 0,
             borderRadius: '4px',
             display: 'flex',
@@ -19091,7 +22459,7 @@ export default function TickerPenProWidget({
           }}
           title="Delete Elliott Wave"
         >
-          <DeletebtnIcon width={16} height={16} />
+          <DeletebtnIcon width={20} height={20} />
         </button>
       </div>
     );
@@ -19110,6 +22478,11 @@ export default function TickerPenProWidget({
     >
       <style>{`
         /* Force enlarged top panel height, icon size and vertical alignment */
+        .ticker-pen-pro-period-bar.custom-native-bars-replaced .symbol,
+        .ticker-pen-pro-period-bar.custom-native-bars-replaced .period,
+        .ticker-pen-pro-period-bar.custom-native-bars-replaced .tools {
+          display: none !important;
+        }
         .ticker-pen-pro-period-bar {
           gap: 4px !important;
           padding: 2px 8px !important;
@@ -19168,6 +22541,8 @@ export default function TickerPenProWidget({
         }
 
         .custom-indicators-container,
+        .custom-alert-btn,
+        .custom-alerts-drawer-btn,
         .custom-top-settings-btn,
         .custom-screenshot-btn,
         .custom-fullscreen-btn {
@@ -19189,17 +22564,20 @@ export default function TickerPenProWidget({
         .ticker-pen-pro-period-bar .period,
         .ticker-pen-pro-period-bar .symbol,
         .ticker-pen-pro-period-bar .custom-layout-main-btn,
-        .ticker-pen-pro-period-bar .custom-timeframes-arrow-btn {
+        .ticker-pen-pro-period-bar .custom-period-dropdown-container,
+        .ticker-pen-pro-period-bar .custom-charttype-dropdown-container {
           border-radius: 6px !important;
         }
 
         /* Split button left side */
+        .custom-timeframe-current-btn,
         .custom-charttype-main-btn,
         .custom-indicators-btn {
           border-radius: 6px 0 0 6px !important;
         }
 
         /* Split button right side */
+        .custom-period-dropdown-container .custom-timeframes-arrow-btn,
         .custom-charttype-arrow-btn,
         .custom-indicators-arrow-btn {
           border-radius: 0 6px 6px 0 !important;
@@ -19291,6 +22669,11 @@ export default function TickerPenProWidget({
         .hide-native-cursor canvas {
           cursor: none !important;
         }
+        .custom-quick-qty-input::-webkit-outer-spin-button,
+        .custom-quick-qty-input::-webkit-inner-spin-button {
+          -webkit-appearance: none;
+          margin: 0;
+        }
       `}</style>
       <div
         ref={containerRef}
@@ -19303,6 +22686,24 @@ export default function TickerPenProWidget({
           if (target && target.closest('button, input, select, textarea, a, [role="button"], .custom-side-tool-panel, .custom-tool-popover-menu, .ticker-pen-pro-period-bar, [class*="modal"], [class*="dialog"], [class*="popover"], [class*="dropdown"], [class*="toolbar"], [class*="settings"], [class*="floating"]')) {
             if (customCursorPos !== null) setCustomCursorPos(null);
             return;
+          }
+          if (customCursorMode === 'dot') {
+            let hoveringAnchor = false;
+            try {
+              const activeAnchor = getGlobalActiveDragAnchor();
+              hoveringAnchor = Boolean(activeAnchor && activeAnchor.index !== null && activeAnchor.index !== undefined);
+              if (!hoveringAnchor) {
+                const chart = (window as any).__active_chart_instance__ || coreChartRef.current;
+                const hoverInfo = chart?._chartStore?.getHoverOverlayInfo?.();
+                // Match the other cursor modes: hide the custom dot whenever
+                // a chart drawing/tool overlay is under the pointer.
+                hoveringAnchor = Boolean(hoverInfo?.overlay);
+              }
+            } catch { }
+            if (hoveringAnchor) {
+              if (customCursorPos !== null) setCustomCursorPos(null);
+              return;
+            }
           }
           const rect = e.currentTarget.getBoundingClientRect();
           setCustomCursorPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
@@ -19354,6 +22755,82 @@ export default function TickerPenProWidget({
       )}
       {renderWatermark()}
       {renderStatusLine()}
+      {replayStatus === 'selecting' && replayHoverIndicator && (
+        <div
+          className="custom-replay-selector-overlay"
+          style={{
+            position: 'absolute',
+            left: `${replayHoverIndicator.paneLeft}px`,
+            top: `${replayHoverIndicator.paneTop}px`,
+            width: `${replayHoverIndicator.paneWidth}px`,
+            height: `${replayHoverIndicator.paneHeight}px`,
+            pointerEvents: 'none',
+            zIndex: 44,
+            overflow: 'hidden',
+          }}
+        >
+          {/* Dimmed future bars region to the right of the hover cursor */}
+          <div
+            style={{
+              position: 'absolute',
+              left: `${replayHoverIndicator.lineX}px`,
+              top: 0,
+              right: 0,
+              bottom: 0,
+              backgroundColor: 'rgba(41, 98, 255, 0.1)',
+            }}
+          />
+          {/* Vertical dashed cut guide */}
+          <div
+            style={{
+              position: 'absolute',
+              left: `${replayHoverIndicator.lineX}px`,
+              top: 0,
+              bottom: 0,
+              width: 0,
+              borderLeft: '2px dashed #2962ff',
+            }}
+          />
+          {/* Cut timestamp badge */}
+          <div
+            style={{
+              position: 'absolute',
+              left: `${Math.max(54, Math.min(replayHoverIndicator.paneWidth - 54, replayHoverIndicator.lineX))}px`,
+              bottom: '28px',
+              transform: 'translateX(-50%)',
+              padding: '2px 7px',
+              borderRadius: '4px',
+              backgroundColor: '#2962ff',
+              color: '#ffffff',
+              fontSize: '11px',
+              fontWeight: 600,
+              fontFamily: 'var(--font-sans, Rubik, sans-serif)',
+              whiteSpace: 'nowrap',
+              boxShadow: '0 2px 8px rgba(0,0,0,0.4)',
+            }}
+          >
+            {formatReplayTimestamp(replayHoverIndicator.timestamp, currentPeriod.text)}
+          </div>
+        </div>
+      )}
+      <ReplayControlsBar
+        status={replayStatus}
+        isPlaying={isReplayPlaying}
+        speed={replaySpeed}
+        currentIndex={replayProgress.index}
+        totalBars={replayProgress.total}
+        currentTimestamp={replayProgress.cutoffTs}
+        periodText={currentPeriod.text}
+        canStepBack={replayProgress.index > 0}
+        canStepForward={replayProgress.total > 0 && replayProgress.index < replayProgress.total - 1}
+        onJumpToBar={enterReplaySelectingMode}
+        onTogglePlay={() => setIsReplayPlaying((prev) => !prev)}
+        onStepForward={() => stepReplayForward()}
+        onStepBackward={stepReplayBackward}
+        onSpeedChange={(spd) => setReplaySpeed(spd)}
+        onExitReplay={exitReplayMode}
+        onCancelSelect={cancelReplaySelectingMode}
+      />
       {renderCurrencyDropdown()}
       {renderFloatingControls()}
       {renderIndicatorSettingsModal()}
@@ -19373,11 +22850,108 @@ export default function TickerPenProWidget({
         coreChart={coreChartRef.current}
         container={containerRef.current}
         positions={positions}
-        executions={executions}
+        executions={(() => {
+          if (!executions || executions.length === 0) return executions;
+          if (replayStatus !== 'active' || replayProgress.cutoffTs === null) return executions;
+          const nextRawBar = replayAllRawBarsRef.current[replayProgress.index + 1];
+          const nextBarTs = nextRawBar ? Number(nextRawBar.timestamp) : NaN;
+          const intervalMs = getPeriodDurationMs(currentPeriod);
+          const maxExecTs =
+            Number.isFinite(nextBarTs) && nextBarTs > replayProgress.cutoffTs
+              ? nextBarTs - 1
+              : replayProgress.cutoffTs + (intervalMs > 0 ? intervalMs - 1 : 0);
+          return executions.filter((exec) => exec.timestamp <= maxExecTs);
+        })()}
         onPositionClose={onPositionClose}
         onPositionReverse={onPositionReverse}
         onModifyTP={onModifyTP}
         onModifySL={onModifySL}
+        chartBgColor={styles?.bgColor}
+        chartBgColor2={styles?.bgType === 'gradient' ? styles?.bgColor2 : undefined}
+      />
+      <ChartAlertsOverlay
+        coreChart={coreChartRef.current}
+        container={containerRef.current}
+        symbol={symbol}
+        livePrice={liveMarketPrice}
+        disabledQuickPlus={replayStatus === 'selecting'}
+        onCreateAlertAtPrice={(price) => {
+          setAlertModalState({
+            isOpen: true,
+            initialPrice: price,
+            editingAlert: null,
+          });
+        }}
+        onEditAlert={(alert) => {
+          setAlertModalState({
+            isOpen: true,
+            editingAlert: alert,
+          });
+        }}
+        onOpenAlertsDrawer={() => setAlertsDrawerOpen(true)}
+      />
+      <OrderFlowInteractiveOverlay
+        coreChart={coreChartRef.current}
+        container={containerRef.current}
+        active={chartType === 'orderflow'}
+        onToggleLegendOption={(key: OrderFlowLegendToggleKey) => {
+          const curStyles = { ...(stylesRef.current || (window as any).__chart_styles__ || {}) };
+          const nextVal = !(curStyles[key] !== false);
+          const nextStyles = { ...curStyles, [key]: nextVal };
+          stylesRef.current = nextStyles;
+          (window as any).__chart_styles__ = nextStyles;
+          const syncSettings = getLayoutSyncState().settings;
+          if (syncSettings !== false) {
+            try {
+              const saved = localStorage.getItem('__custom_settings_styles__');
+              const parsed = saved ? JSON.parse(saved) : {};
+              localStorage.setItem('__custom_settings_styles__', JSON.stringify({ ...parsed, [key]: nextVal }));
+            } catch { /* ignore storage errors */ }
+          }
+          window.dispatchEvent(new CustomEvent('chart-styles-changed', {
+            detail: syncSettings === false
+              ? { chartIdx: idx ?? 0, paneScoped: true, styles: nextStyles }
+              : { [key]: nextVal },
+          }));
+          const c = coreChartRef.current;
+          if (c && typeof c.overrideIndicator === 'function') {
+            try {
+              c.overrideIndicator({ name: 'ORDERFLOW_OVERLAY', paneId: 'candle_pane' });
+              if (typeof c.invalidate === 'function') c.invalidate();
+            } catch { /* ignore */ }
+          }
+        }}
+      />
+      <AlertModal
+        isOpen={alertModalState.isOpen}
+        symbol={symbol}
+        interval={currentPeriod.text}
+        livePrice={liveMarketPrice}
+        initialPrice={alertModalState.initialPrice}
+        initialDrawing={alertModalState.initialDrawing}
+        initialIndicator={alertModalState.initialIndicator}
+        editingAlert={alertModalState.editingAlert}
+        onClose={() => setAlertModalState({ isOpen: false })}
+      />
+      <AlertsDrawer
+        isOpen={alertsDrawerOpen}
+        currentSymbol={symbol}
+        onClose={() => setAlertsDrawerOpen(false)}
+        onCreateAlert={() => {
+          setAlertsDrawerOpen(false);
+          setAlertModalState({
+            isOpen: true,
+            initialPrice: liveMarketPrice,
+            editingAlert: null,
+          });
+        }}
+        onEditAlert={(alert) => {
+          setAlertModalState({
+            isOpen: true,
+            editingAlert: alert,
+          });
+        }}
+        onSelectSymbol={onSymbolChange}
       />
       {/* Network Connection Error Overlay */}
       {networkError?.isError && (
@@ -19455,10 +23029,6 @@ export default function TickerPenProWidget({
           </div>
         </div>
       )}
-      <MarketConnectionModal
-        isOpen={showMarketConnectionModal}
-        onClose={() => setShowMarketConnectionModal(false)}
-      />
     </div>
   );
 }

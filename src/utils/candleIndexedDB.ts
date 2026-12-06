@@ -10,6 +10,8 @@ export interface StoredCandle {
   low: number;
   close: number;
   volume?: number;
+  buyVolume?: number;
+  sellVolume?: number;
   turnover?: number;
 }
 

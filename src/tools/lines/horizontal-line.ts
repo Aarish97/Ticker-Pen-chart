@@ -13,6 +13,7 @@ export interface HorizontalLineOptions extends DrawingOptions {
   showPrice?: boolean;
   showLabel?: boolean;
   labelText?: string;
+  labelAlign?: 'left' | 'center' | 'right';
 }
 
 /**
@@ -38,14 +39,15 @@ export class HorizontalLine extends Drawing {
     style: Partial<DrawingStyle> = {},
     options: Partial<HorizontalLineOptions> = {}
   ) {
-    const { showPrice, showLabel, labelText, ...baseOptions } = options;
+    const { showPrice, showLabel, labelText, labelAlign, ...baseOptions } = options;
     super(id, anchors, style, baseOptions);
 
     this._horizontalLineOptions = {
       ...this._options,
       showPrice: showPrice ?? true,
-      showLabel: showLabel ?? false,
+      showLabel: showLabel ?? true,
       labelText: labelText ?? '',
+      labelAlign: labelAlign ?? 'center',
     };
   }
 

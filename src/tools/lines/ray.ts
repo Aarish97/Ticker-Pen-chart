@@ -10,6 +10,12 @@ import { RayPaneView } from './ray-pane-view';
  */
 export interface RayOptions extends DrawingOptions {
   showAngle?: boolean;
+  showPriceChange?: boolean;
+  showPercentChange?: boolean;
+  showBars?: boolean;
+  showMiddlePoint?: boolean;
+  showLabel?: boolean;
+  labelText?: string;
 }
 
 /**
@@ -31,13 +37,29 @@ export class Ray extends BaseLine {
     style: Partial<DrawingStyle> = {},
     options: Partial<RayOptions> = {}
   ) {
-    const { showAngle, ...baseOptions } = options;
+    const {
+      showAngle,
+      showPriceChange,
+      showPercentChange,
+      showBars,
+      showMiddlePoint,
+      showLabel,
+      labelText,
+      ...baseOptions
+    } = options;
+    delete (baseOptions as Record<string, unknown>).showDistance;
     // Force extendRight to true for ray behavior
     super(id, anchors, style, { ...baseOptions, extendRight: true });
 
     this._rayOptions = {
       ...this._options,
       showAngle: showAngle ?? false,
+      showPriceChange: showPriceChange ?? false,
+      showPercentChange: showPercentChange ?? false,
+      showBars: showBars ?? false,
+      showMiddlePoint: showMiddlePoint ?? false,
+      showLabel: showLabel ?? true,
+      labelText: labelText ?? '',
     };
   }
 

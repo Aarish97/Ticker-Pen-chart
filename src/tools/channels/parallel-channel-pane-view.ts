@@ -3,7 +3,7 @@ import type { CanvasRenderingTarget2D, BitmapCoordinatesRenderingScope } from 'f
 
 import type { ParallelChannel } from './parallel-channel';
 import { extendLineToViewport } from '../../core/geometry';
-import { applyStyle, drawLine, drawControlPoints, drawDashedLine } from '../../rendering/canvas-utils';
+import { applyStyle, drawLine, drawControlPoints, drawDashedLine, drawChannelCustomLabel } from '../../rendering/canvas-utils';
 
 export class ParallelChannelPaneView implements IPrimitivePaneView {
   private _renderer: ParallelChannelPaneRenderer;
@@ -129,6 +129,15 @@ class ParallelChannelPaneRenderer implements IPrimitivePaneRenderer {
         drawDashedLine(ctx, drawP1M, drawP2M, [5, 5], pixelRatio);
       }
     }
+
+    drawChannelCustomLabel(
+      ctx,
+      [p1, p2],
+      hasParallel ? [p1Parallel, p2Parallel] : [p1, p2],
+      options,
+      this._drawing.style.lineColor || '#2962FF',
+      pixelRatio
+    );
 
     // Draw control handles using standard drawing style if selected/editing (and not overridden by adapter)
     const state = this._drawing.state;
